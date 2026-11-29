@@ -127,6 +127,17 @@ public sealed class OpenApiContractTests
         Assert.True(loginProps.TryGetProperty("emailVerified", out _));
         Assert.True(loginProps.TryGetProperty("refreshToken", out _));
 
+        // Capabilities & AdminIssuedRecoveryDto mobile deep-link fields
+        var capsSchema = ResolveSchema(root, GetOperationResponse(root, "/api/auth/capabilities", "get", "200")
+            .GetProperty("content").GetProperty("application/json").GetProperty("schema"));
+        Assert.True(capsSchema.GetProperty("properties").TryGetProperty("mobileDeepLinksEnabled", out _));
+
+        var adminResetPath = root.GetProperty("paths").EnumerateObject()
+            .First(p => p.Name.EndsWith("/{id}/reset-password", StringComparison.OrdinalIgnoreCase)).Name;
+        var adminResetSchema = ResolveSchema(root, GetOperationResponse(root, adminResetPath, "post", "200")
+            .GetProperty("content").GetProperty("application/json").GetProperty("schema"));
+        Assert.True(adminResetSchema.GetProperty("properties").TryGetProperty("mobileResetUrl", out _));
+
         // Błędy 4xx/5xx powinny wskazywać na ProblemDetails z media type application/problem+json
         var login401 = GetOperationResponse(root, "/api/auth/login", "post", "401");
         var login401Content = login401.GetProperty("content");

@@ -9,6 +9,19 @@ public sealed class AuthOptions
     public const string DefaultPublicBaseUrl = "http://localhost:8080";
     public const string DefaultPasswordResetUrlTemplate = "{baseUrl}/reset-password?token={token}";
     public const string DefaultEmailVerificationUrlTemplate = "{baseUrl}/verify-email?token={token}";
+    public const string DefaultMobilePasswordResetUrlTemplate = "schoolmusic://reset-password?token={token}";
+    public const string DefaultMobileEmailVerificationUrlTemplate = "schoolmusic://verify-email?token={token}";
+    public const string DefaultMobileAppReturnUrl = "schoolmusic://";
+
+    private static readonly string[] DefaultAllowedActionSchemes = ["https", "http", "schoolmusic"];
+    private static readonly HashSet<string> BlockedSchemes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "javascript",
+        "data",
+        "vbscript",
+        "file",
+        "about"
+    };
 
     public bool AllowLocalRegistration { get; set; }
     public bool EmailLoginEnabled { get; set; } = true;
@@ -17,8 +30,11 @@ public sealed class AuthOptions
     public string PublicBaseUrl { get; set; } = DefaultPublicBaseUrl;
     public string PasswordResetUrlTemplate { get; set; } = DefaultPasswordResetUrlTemplate;
     public string EmailVerificationUrlTemplate { get; set; } = DefaultEmailVerificationUrlTemplate;
-    public string? MobilePasswordResetUrlTemplate { get; set; }
-    public string? MobileEmailVerificationUrlTemplate { get; set; }
+    public bool MobileDeepLinksEnabled { get; set; } = true;
+    public string? MobilePasswordResetUrlTemplate { get; set; } = DefaultMobilePasswordResetUrlTemplate;
+    public string? MobileEmailVerificationUrlTemplate { get; set; } = DefaultMobileEmailVerificationUrlTemplate;
+    public string? MobileAppReturnUrl { get; set; } = DefaultMobileAppReturnUrl;
+    public string[] AllowedActionSchemes { get; set; } = [.. DefaultAllowedActionSchemes];
 
     public string BuildPasswordResetUrl(string rawToken) =>
         BuildActionUrl(PasswordResetUrlTemplate, DefaultPasswordResetUrlTemplate, rawToken);
@@ -27,10 +43,23 @@ public sealed class AuthOptions
         BuildActionUrl(EmailVerificationUrlTemplate, DefaultEmailVerificationUrlTemplate, rawToken);
 
     public string? BuildMobilePasswordResetUrl(string rawToken) =>
-        BuildOptionalMobileActionUrl(MobilePasswordResetUrlTemplate, rawToken);
+        MobileDeepLinksEnabled
+            ? BuildOptionalMobileActionUrl(MobilePasswordResetUrlTemplate, rawToken)
+            : null;
 
     public string? BuildMobileEmailVerificationUrl(string rawToken) =>
-        BuildOptionalMobileActionUrl(MobileEmailVerificationUrlTemplate, rawToken);
+        MobileDeepLinksEnabled
+            ? BuildOptionalMobileActionUrl(MobileEmailVerificationUrlTemplate, rawToken)
+            : null;
+
+    public string? BuildMobileAppReturnUrl()
+    {
+        if (!MobileDeepLinksEnabled || string.IsNullOrWhiteSpace(MobileAppReturnUrl))
+            return null;
+
+        var candidate = MobileAppReturnUrl.Trim();
+        return IsSafeActionUri(candidate, AllowedActionSchemes) ? candidate : null;
+    }
 
     private string BuildActionUrl(string? template, string fallbackTemplate, string rawToken)
     {
@@ -48,21 +77,46 @@ public sealed class AuthOptions
             return null;
 
         var resolved = BuildActionUrl(template, template, rawToken);
-        return IsSafeActionUri(resolved) ? resolved : null;
+        return IsSafeActionUri(resolved, AllowedActionSchemes) ? resolved : null;
     }
 
-    public static bool IsSafeActionUri(string? candidate)
+    public bool IsAllowedActionUri(string? candidate) =>
+        IsSafeActionUri(candidate, AllowedActionSchemes);
+
+    public static bool IsSafeActionUri(string? candidate) =>
+        IsSafeActionUri(candidate, DefaultAllowedActionSchemes);
+
+    public static bool IsSafeActionUri(string? candidate, IEnumerable<string>? allowedSchemes)
     {
         if (string.IsNullOrWhiteSpace(candidate))
             return false;
 
-        if (!Uri.TryCreate(candidate.Trim(), UriKind.Absolute, out var uri))
+        var trimmed = candidate.Trim();
+        if (trimmed.Any(char.IsControl))
             return false;
 
-        return !uri.Scheme.Equals("javascript", StringComparison.OrdinalIgnoreCase) &&
-               !uri.Scheme.Equals("data", StringComparison.OrdinalIgnoreCase) &&
-               !uri.Scheme.Equals("vbscript", StringComparison.OrdinalIgnoreCase) &&
-               !uri.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase) &&
-               !uri.Scheme.Equals("about", StringComparison.OrdinalIgnoreCase);
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return false;
+
+        if (!string.IsNullOrEmpty(uri.UserInfo) || BlockedSchemes.Contains(uri.Scheme))
+            return false;
+
+        var effectiveAllowlist = (allowedSchemes ?? DefaultAllowedActionSchemes)
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .Where(s => !BlockedSchemes.Contains(s))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (effectiveAllowlist.Count == 0 || !effectiveAllowlist.Contains(uri.Scheme))
+            return false;
+
+        if ((uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ||
+             uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) &&
+            string.IsNullOrWhiteSpace(uri.Host))
+        {
+            return false;
+        }
+
+        return true;
     }
 }

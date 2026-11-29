@@ -76,12 +76,13 @@ public sealed class AuthPagesController(
             .Append("<p class=\"muted\">Zweryfikowany adres: <strong>")
             .Append(verifiedEmail)
             .Append("</strong></p>")
-            .Append("<p class=\"muted\">Możesz teraz wrócić do aplikacji SchoolMusic i zalogować się tym adresem e-mail.</p>")
-            .ToString();
+            .Append("<p class=\"muted\">Możesz teraz wrócić do aplikacji SchoolMusic i zalogować się tym adresem e-mail.</p>");
+
+        AppendReturnToAppButton(body, _authOptions.BuildMobileAppReturnUrl());
 
         return HtmlResult(
             StatusCodes.Status200OK,
-            RenderDocument("Weryfikacja adresu e-mail", "Adres e-mail zweryfikowany", body));
+            RenderDocument("Adres e-mail zweryfikowany", "Adres e-mail zweryfikowany", body.ToString()));
     }
 
     /// <summary>
@@ -146,12 +147,13 @@ public sealed class AuthPagesController(
             .Append("<div class=\"alert alert-success\">")
             .Append(message)
             .Append("</div>")
-            .Append("<p class=\"muted\">Wszystkie wcześniejsze sesje zostały wylogowane ze względów bezpieczeństwa. Wróć do aplikacji SchoolMusic i zaloguj się nowym hasłem.</p>")
-            .ToString();
+            .Append("<p class=\"muted\">Wszystkie wcześniejsze sesje zostały wylogowane ze względów bezpieczeństwa. Wróć do aplikacji SchoolMusic i zaloguj się nowym hasłem.</p>");
+
+        AppendReturnToAppButton(body, _authOptions.BuildMobileAppReturnUrl());
 
         return HtmlResult(
             StatusCodes.Status200OK,
-            RenderDocument("Reset hasła", "Hasło zostało zmienione", body));
+            RenderDocument("Hasło zostało zmienione", "Hasło zostało zmienione", body.ToString()));
     }
 
     private string RenderVerifyEmailForm(string token, string? statusMessage, bool isError)
@@ -159,17 +161,30 @@ public sealed class AuthPagesController(
         var body = new StringBuilder();
         AppendAlert(body, statusMessage, isError);
 
-        body.Append("<p class=\"muted\">Kliknij przycisk poniżej, aby potwierdzić przypisanie adresu e-mail do konta SchoolMusic.</p>");
-        body.Append("<form method=\"post\" action=\"/verify-email\">");
-        AppendTokenInputOrHidden(body, token, "Token weryfikacyjny");
-        body.Append("<button type=\"submit\" class=\"btn-primary\">Potwierdź adres e-mail</button>");
-        body.Append("</form>");
-
-        AppendMobileSection(
+        var mobileUrl = _authOptions.BuildMobileEmailVerificationUrl(token);
+        var hasMobileCta = AppendMobilePrimarySection(
             body,
             token,
-            _authOptions.BuildMobileEmailVerificationUrl(token),
-            "Token weryfikacyjny");
+            mobileUrl,
+            "Otwórz w aplikacji SchoolMusic, aby automatycznie potwierdzić adres e-mail.");
+
+        if (hasMobileCta)
+        {
+            body.Append("<div class=\"divider\"><span>albo dokończ w przeglądarce</span></div>");
+        }
+        else
+        {
+            body.Append("<p class=\"muted\">Kliknij przycisk poniżej, aby potwierdzić przypisanie adresu e-mail do konta SchoolMusic.</p>");
+        }
+
+        body.Append("<form method=\"post\" action=\"/verify-email\">");
+        AppendTokenInputOrHidden(body, token, "Token weryfikacyjny");
+        body.Append("<button type=\"submit\" class=\"")
+            .Append(hasMobileCta ? "btn-secondary" : "btn-primary")
+            .Append("\">Potwierdź adres e-mail</button>");
+        body.Append("</form>");
+
+        AppendMobileTokenCopySection(body, token, "Token weryfikacyjny");
 
         return RenderDocument("Weryfikacja adresu e-mail", "Potwierdź adres e-mail", body.ToString());
     }
@@ -179,25 +194,39 @@ public sealed class AuthPagesController(
         var body = new StringBuilder();
         AppendAlert(body, statusMessage, isError);
 
-        body.Append("<p class=\"muted\">Ustaw nowe hasło do swojego lokalnego konta SchoolMusic (minimum 8 znaków).</p>");
+        var mobileUrl = _authOptions.BuildMobilePasswordResetUrl(token);
+        var hasMobileCta = AppendMobilePrimarySection(
+            body,
+            token,
+            mobileUrl,
+            "Otwórz w aplikacji SchoolMusic, aby ustawić nowe hasło bezpośrednio na telefonie.");
+
+        if (hasMobileCta)
+        {
+            body.Append("<div class=\"divider\"><span>albo ustaw hasło w przeglądarce</span></div>");
+        }
+        else
+        {
+            body.Append("<p class=\"muted\">Ustaw nowe hasło do swojego lokalnego konta SchoolMusic.</p>");
+        }
+
         body.Append("<form method=\"post\" action=\"/reset-password\">");
         AppendTokenInputOrHidden(body, token, "Token resetu hasła");
         body.Append("<div class=\"field\">");
         body.Append("<label for=\"newPassword\">Nowe hasło</label>");
-        body.Append("<input id=\"newPassword\" name=\"newPassword\" type=\"password\" minlength=\"8\" required autocomplete=\"new-password\" />");
+        body.Append("<p id=\"password-constraints\" class=\"field-hint\">Minimum 8 znaków.</p>");
+        body.Append("<input id=\"newPassword\" name=\"newPassword\" type=\"password\" minlength=\"8\" required autocomplete=\"new-password\" aria-describedby=\"password-constraints\" />");
         body.Append("</div>");
         body.Append("<div class=\"field\">");
         body.Append("<label for=\"confirmPassword\">Powtórz nowe hasło</label>");
-        body.Append("<input id=\"confirmPassword\" name=\"confirmPassword\" type=\"password\" minlength=\"8\" required autocomplete=\"new-password\" />");
+        body.Append("<input id=\"confirmPassword\" name=\"confirmPassword\" type=\"password\" minlength=\"8\" required autocomplete=\"new-password\" enterkeyhint=\"done\" />");
         body.Append("</div>");
-        body.Append("<button type=\"submit\" class=\"btn-primary\">Ustaw nowe hasło</button>");
+        body.Append("<button type=\"submit\" class=\"")
+            .Append(hasMobileCta ? "btn-secondary" : "btn-primary")
+            .Append("\">Ustaw nowe hasło</button>");
         body.Append("</form>");
 
-        AppendMobileSection(
-            body,
-            token,
-            _authOptions.BuildMobilePasswordResetUrl(token),
-            "Token resetu hasła");
+        AppendMobileTokenCopySection(body, token, "Token resetu hasła");
 
         return RenderDocument("Reset hasła", "Ustaw nowe hasło", body.ToString());
     }
@@ -208,9 +237,12 @@ public sealed class AuthPagesController(
             return;
 
         var cssClass = isError ? "alert alert-error" : "alert alert-info";
+        var roleAttr = isError ? " role=\"alert\"" : string.Empty;
         body.Append("<div class=\"")
             .Append(cssClass)
-            .Append("\">")
+            .Append('\"')
+            .Append(roleAttr)
+            .Append('>')
             .Append(WebUtility.HtmlEncode(message))
             .Append("</div>");
     }
@@ -222,7 +254,7 @@ public sealed class AuthPagesController(
         {
             body.Append("<div class=\"field\">");
             body.Append("<label for=\"token\">").Append(WebUtility.HtmlEncode(label)).Append("</label>");
-            body.Append("<input id=\"token\" name=\"token\" type=\"text\" required autocomplete=\"off\" placeholder=\"Wklej token z wiadomości e-mail\" />");
+            body.Append("<input id=\"token\" name=\"token\" type=\"text\" required autocomplete=\"one-time-code\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\" placeholder=\"Wklej token z wiadomości e-mail\" />");
             body.Append("</div>");
         }
         else
@@ -231,32 +263,52 @@ public sealed class AuthPagesController(
         }
     }
 
-    private static void AppendMobileSection(StringBuilder body, string token, string? mobileUrl, string tokenLabel)
+    private static bool AppendMobilePrimarySection(
+        StringBuilder body,
+        string token,
+        string? mobileUrl,
+        string description)
+    {
+        if (string.IsNullOrEmpty(token) || string.IsNullOrWhiteSpace(mobileUrl))
+            return false;
+
+        body.Append("<section class=\"mobile-hero\" aria-labelledby=\"mobile-action-heading\">");
+        body.Append("<h2 id=\"mobile-action-heading\">Aplikacja mobilna SchoolMusic</h2>");
+        body.Append("<p class=\"muted\">").Append(WebUtility.HtmlEncode(description)).Append("</p>");
+        body.Append("<p><a class=\"btn-primary\" href=\"")
+            .Append(WebUtility.HtmlEncode(mobileUrl))
+            .Append("\">Otwórz w aplikacji SchoolMusic</a></p>");
+        body.Append("<p class=\"field-hint\">Jeśli korzystasz z komputera lub nie masz zainstalowanej aplikacji, użyj formularza poniżej.</p>");
+        body.Append("</section>");
+        return true;
+    }
+
+    private static void AppendMobileTokenCopySection(StringBuilder body, string token, string tokenLabel)
     {
         if (string.IsNullOrEmpty(token))
             return;
 
-        body.Append("<div class=\"divider\"></div>");
+        body.Append("<div class=\"divider\"><span>lub skopiuj token ręcznie</span></div>");
         body.Append("<div class=\"mobile-box\">");
-        body.Append("<h2>Aplikacja mobilna</h2>");
-        body.Append("<p class=\"muted\">Możesz także skopiować token i wkleić go bezpośrednio w aplikacji mobilnej SchoolMusic.</p>");
-
-        if (!string.IsNullOrWhiteSpace(mobileUrl))
-        {
-            body.Append("<p><a class=\"btn-secondary\" href=\"")
-                .Append(WebUtility.HtmlEncode(mobileUrl))
-                .Append("\">Otwórz w aplikacji SchoolMusic</a></p>");
-        }
-
+        body.Append("<h2>Ręczne wpisanie w aplikacji</h2>");
+        body.Append("<p class=\"field-hint\">Możesz skopiować jednorazowy token i wkleić go ręcznie w aplikacji mobilnej.</p>");
         body.Append("<div class=\"field\">");
         body.Append("<label for=\"mobileToken\">").Append(WebUtility.HtmlEncode(tokenLabel)).Append("</label>");
-        body.Append("<input id=\"mobileToken\" type=\"text\" readonly value=\"")
+        body.Append("<input id=\"mobileToken\" type=\"text\" readonly autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\" value=\"")
             .Append(WebUtility.HtmlEncode(token))
-            .Append("\" aria-label=\"")
-            .Append(WebUtility.HtmlEncode(tokenLabel))
             .Append("\" />");
         body.Append("</div>");
         body.Append("</div>");
+    }
+
+    private static void AppendReturnToAppButton(StringBuilder body, string? returnUrl)
+    {
+        if (string.IsNullOrWhiteSpace(returnUrl))
+            return;
+
+        body.Append("<p class=\"action-top\"><a class=\"btn-primary\" href=\"")
+            .Append(WebUtility.HtmlEncode(returnUrl))
+            .Append("\">Wróć do aplikacji SchoolMusic</a></p>");
     }
 
     private static string RenderDocument(string title, string heading, string bodyHtml)
@@ -269,7 +321,7 @@ public sealed class AuthPagesController(
 <html lang="pl">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="referrer" content="no-referrer" />
   <title>{{safeTitle}} — SchoolMusic</title>
   <style>
@@ -277,11 +329,14 @@ public sealed class AuthPagesController(
       color-scheme: light dark;
       --bg: #f4f6f9;
       --card: #ffffff;
+      --surface-subtle: #eff6ff;
       --text: #111827;
       --muted: #4b5563;
       --border: #d1d5db;
+      --border-input: #6b7280;
       --primary: #2563eb;
       --primary-hover: #1d4ed8;
+      --focus: #1d4ed8;
       --success-bg: #ecfdf5;
       --success-border: #10b981;
       --success-text: #065f46;
@@ -296,11 +351,14 @@ public sealed class AuthPagesController(
       :root {
         --bg: #0f172a;
         --card: #1e293b;
+        --surface-subtle: #172554;
         --text: #f8fafc;
         --muted: #cbd5e1;
         --border: #334155;
+        --border-input: #64748b;
         --primary: #3b82f6;
         --primary-hover: #2563eb;
+        --focus: #93c5fd;
         --success-bg: #064e3b;
         --success-border: #10b981;
         --success-text: #d1fae5;
@@ -327,7 +385,7 @@ public sealed class AuthPagesController(
     }
     .card {
       width: 100%;
-      max-width: 440px;
+      max-width: 460px;
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 14px;
@@ -351,35 +409,54 @@ public sealed class AuthPagesController(
       margin: 0 0 0.4rem;
       font-size: 1rem;
     }
-    p { margin: 0 0 1rem; }
+    p { margin: 0 0 0.9rem; }
     .muted { color: var(--muted); font-size: 0.95rem; }
-    .field { margin-bottom: 1rem; }
+    .field-hint { color: var(--muted); font-size: 0.85rem; margin: 0 0 0.4rem; }
+    .mobile-hero {
+      background: var(--surface-subtle);
+      border: 1px solid var(--info-border);
+      border-radius: 10px;
+      padding: 1rem;
+      margin-block-end: 1rem;
+    }
+    .mobile-hero > p:last-child { margin-bottom: 0; }
+    .action-top { margin-top: 1.1rem; }
+    .field { margin-bottom: 1.1rem; }
     label {
       display: block;
-      font-size: 0.88rem;
+      font-size: 0.9rem;
       font-weight: 600;
-      margin-bottom: 0.35rem;
+      margin-bottom: 0.3rem;
     }
     input {
       width: 100%;
+      min-block-size: 48px;
       padding: 0.65rem 0.75rem;
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-input);
       border-radius: 8px;
       background: transparent;
       color: var(--text);
-      font-size: 0.95rem;
+      font: inherit;
+      font-size: max(1rem, 1em);
+    }
+    input:user-invalid {
+      border-color: var(--error-border);
     }
     input[readonly] {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.85rem;
+      font-size: max(0.88rem, 0.88em);
       user-select: all;
     }
     .btn-primary, .btn-secondary {
-      display: inline-block;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       width: 100%;
+      min-block-size: 48px;
       padding: 0.75rem 1rem;
       border-radius: 8px;
-      font-size: 0.95rem;
+      font: inherit;
+      font-size: 1rem;
       font-weight: 600;
       text-align: center;
       text-decoration: none;
@@ -392,9 +469,21 @@ public sealed class AuthPagesController(
     }
     .btn-primary:hover { background: var(--primary-hover); }
     .btn-secondary {
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-input);
       color: var(--text);
       background: transparent;
+    }
+    .btn-secondary:hover {
+      background: var(--bg);
+    }
+    :where(a:any-link, button, input):focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+    @media (pointer: coarse) {
+      input, .btn-primary, .btn-secondary {
+        min-block-size: 52px;
+      }
     }
     .alert {
       padding: 0.8rem 0.9rem;
@@ -407,9 +496,18 @@ public sealed class AuthPagesController(
     .alert-error { background: var(--error-bg); border-color: var(--error-border); color: var(--error-text); }
     .alert-info { background: var(--info-bg); border-color: var(--info-border); color: var(--info-text); }
     .divider {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      color: var(--muted);
+      font-size: 0.85rem;
+      margin: 1.25rem 0 1rem;
+    }
+    .divider::before, .divider::after {
+      content: "";
+      flex: 1;
       height: 1px;
       background: var(--border);
-      margin: 1.35rem 0 1.1rem;
     }
   </style>
 </head>

@@ -16,7 +16,8 @@ public sealed record AdminIssuedRecoveryDto(
     string Username,
     string ResetToken,
     string ResetUrl,
-    DateTime ExpiresAtUtc
+    DateTime ExpiresAtUtc,
+    string? MobileResetUrl = null
 );
 
 /// <summary>
@@ -106,10 +107,17 @@ public sealed class PasswordRecoveryService(
         }
 
         var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
-        var (_, rawToken, expiresAt, resetUrl) = await CreateResetTokenAsync(user.Id, utcNow, cancellationToken);
+        var (_, rawToken, expiresAt, resetUrl, mobileResetUrl) = await CreateResetTokenAsync(user.Id, utcNow, cancellationToken);
 
-        var text = $"Aby ustawić nowe hasło w SchoolMusic, otwórz jednorazowy link (ważny do {expiresAt:u}): {resetUrl}";
-        var html = $"<p>Aby ustawić nowe hasło w SchoolMusic, kliknij jednorazowy link (ważny przez {Math.Clamp(_authOptions.PasswordResetTokenMinutes, 5, 60)} min):</p><p><a href=\"{System.Net.WebUtility.HtmlEncode(resetUrl)}\">{System.Net.WebUtility.HtmlEncode(resetUrl)}</a></p>";
+        var mobileHint = !string.IsNullOrWhiteSpace(mobileResetUrl)
+            ? " Na telefonie po otwarciu linku możesz od razu przejść przyciskiem do aplikacji mobilnej SchoolMusic."
+            : string.Empty;
+        var text = $"Aby ustawić nowe hasło w SchoolMusic, otwórz jednorazowy link (ważny do {expiresAt:u}): {resetUrl}{mobileHint}";
+        var encodedResetUrl = System.Net.WebUtility.HtmlEncode(resetUrl);
+        var html = $"<p>Aby ustawić nowe hasło w SchoolMusic, kliknij jednorazowy link (ważny przez {Math.Clamp(_authOptions.PasswordResetTokenMinutes, 5, 60)} min):</p><p><a href=\"{encodedResetUrl}\">{encodedResetUrl}</a></p>" +
+            (!string.IsNullOrWhiteSpace(mobileResetUrl)
+                ? "<p>Na telefonie po otwarciu strony możesz jednym kliknięciem otworzyć reset hasła bezpośrednio w aplikacji mobilnej SchoolMusic.</p>"
+                : string.Empty);
 
         await emailSender.SendAsync(user.Email, "SchoolMusic — odzyskiwanie hasła", text, html, resetUrl, cancellationToken);
         logger?.LogInformation("Wysłano jednorazowy token resetu hasła dla konta lokalnego {UserId}.", user.Id);
@@ -205,7 +213,7 @@ public sealed class PasswordRecoveryService(
         }
 
         var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
-        var (_, rawToken, expiresAt, resetUrl) = await CreateResetTokenAsync(targetUser.Id, utcNow, cancellationToken);
+        var (_, rawToken, expiresAt, resetUrl, mobileResetUrl) = await CreateResetTokenAsync(targetUser.Id, utcNow, cancellationToken);
         await sessionTokenService.RevokeAllUserSessionsAsync(targetUser, cancellationToken);
 
         logger?.LogInformation(
@@ -218,10 +226,11 @@ public sealed class PasswordRecoveryService(
             targetUser.UserLogin,
             rawToken,
             resetUrl,
-            expiresAt));
+            expiresAt,
+            mobileResetUrl));
     }
 
-    private async Task<(PasswordResetToken Entity, string RawToken, DateTime ExpiresAt, string ResetUrl)> CreateResetTokenAsync(
+    private async Task<(PasswordResetToken Entity, string RawToken, DateTime ExpiresAt, string ResetUrl, string? MobileResetUrl)> CreateResetTokenAsync(
         int userId,
         DateTime utcNow,
         CancellationToken cancellationToken)
@@ -248,7 +257,8 @@ public sealed class PasswordRecoveryService(
         await context.SaveChangesAsync(cancellationToken);
 
         var resetUrl = _authOptions.BuildPasswordResetUrl(rawToken);
+        var mobileResetUrl = _authOptions.BuildMobilePasswordResetUrl(rawToken);
 
-        return (entity, rawToken, expiresAt, resetUrl);
+        return (entity, rawToken, expiresAt, resetUrl, mobileResetUrl);
     }
 }

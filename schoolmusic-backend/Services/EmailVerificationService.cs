@@ -236,8 +236,16 @@ public sealed class EmailVerificationService(
         await context.SaveChangesAsync(cancellationToken);
 
         var url = _authOptions.BuildEmailVerificationUrl(rawToken);
-        var text = $"Potwierdź adres e-mail w SchoolMusic, otwierając jednorazowy link (ważny do {expiresAt:u}): {url}";
-        var html = $"<p>Potwierdź adres e-mail w SchoolMusic, klikając jednorazowy link:</p><p><a href=\"{System.Net.WebUtility.HtmlEncode(url)}\">{System.Net.WebUtility.HtmlEncode(url)}</a></p>";
+        var mobileUrl = _authOptions.BuildMobileEmailVerificationUrl(rawToken);
+        var mobileHint = !string.IsNullOrWhiteSpace(mobileUrl)
+            ? " Na telefonie po otwarciu linku możesz od razu przejść przyciskiem do aplikacji mobilnej SchoolMusic."
+            : string.Empty;
+        var text = $"Potwierdź adres e-mail w SchoolMusic, otwierając jednorazowy link (ważny do {expiresAt:u}): {url}{mobileHint}";
+        var encodedUrl = System.Net.WebUtility.HtmlEncode(url);
+        var html = $"<p>Potwierdź adres e-mail w SchoolMusic, klikając jednorazowy link:</p><p><a href=\"{encodedUrl}\">{encodedUrl}</a></p>" +
+            (!string.IsNullOrWhiteSpace(mobileUrl)
+                ? "<p>Na telefonie po otwarciu strony możesz jednym kliknięciem otworzyć weryfikację bezpośrednio w aplikacji mobilnej SchoolMusic.</p>"
+                : string.Empty);
 
         await emailSender.SendAsync(normalizedEmail, "SchoolMusic — weryfikacja adresu e-mail", text, html, url, cancellationToken);
     }

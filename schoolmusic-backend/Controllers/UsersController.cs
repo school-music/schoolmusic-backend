@@ -145,13 +145,29 @@ public class UsersController : ControllerBase
         bool LdapEnabled,
         bool PasswordRecoveryEnabled,
         string? SchoolIdentityProviderUrl,
-        string SchoolRecoveryGuidance
+        string SchoolRecoveryGuidance,
+        bool MobileDeepLinksEnabled = true
     );
 
     public sealed record AuthMessageResponseDto(string Message);
 
     private bool IsEmailLoginEnabled =>
         _authOptions?.Value.EmailLoginEnabled ?? _configuration.GetValue("Auth:EmailLoginEnabled", true);
+
+    private bool AreMobileDeepLinksEnabled
+    {
+        get
+        {
+            var opts = _authOptions?.Value;
+            if (opts != null)
+            {
+                return opts.BuildMobileEmailVerificationUrl("probe") != null ||
+                       opts.BuildMobilePasswordResetUrl("probe") != null;
+            }
+
+            return _configuration.GetValue("Auth:MobileDeepLinksEnabled", true);
+        }
+    }
 
     /// <summary>
     /// Zwraca publiczne możliwości uwierzytelniania skonfigurowane na tym serwerze.
@@ -171,7 +187,8 @@ public class UsersController : ControllerBase
             LdapEnabled: _ldapService.IsEnabled,
             PasswordRecoveryEnabled: true,
             SchoolIdentityProviderUrl: string.IsNullOrWhiteSpace(schoolUrl) ? null : schoolUrl.Trim(),
-            SchoolRecoveryGuidance: guidance));
+            SchoolRecoveryGuidance: guidance,
+            MobileDeepLinksEnabled: AreMobileDeepLinksEnabled));
     }
 
     /// <summary>

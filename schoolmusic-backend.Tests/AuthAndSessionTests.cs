@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
+using schoolmusic_backend.Configuration;
 using schoolmusic_backend.Controllers;
 using schoolmusic_backend.Models;
 using schoolmusic_backend.Services;
@@ -57,6 +58,7 @@ public sealed class AuthAndSessionTests
         Assert.True(caps.EmailLoginEnabled);
         Assert.True(caps.LdapEnabled);
         Assert.True(caps.PasswordRecoveryEnabled);
+        Assert.True(caps.MobileDeepLinksEnabled);
         Assert.Equal("https://idp.school.test/reset-password", caps.SchoolIdentityProviderUrl);
     }
 
@@ -358,6 +360,9 @@ public sealed class AuthAndSessionTests
         var issued = await adminIssueResp.Content.ReadFromJsonAsync<AdminIssuedRecoveryDto>();
         Assert.NotNull(issued);
         Assert.False(string.IsNullOrWhiteSpace(issued.ResetToken));
+        Assert.Equal(
+            $"schoolmusic://reset-password?token={Uri.EscapeDataString(issued.ResetToken)}",
+            issued.MobileResetUrl);
 
         client.DefaultRequestHeaders.Authorization = null;
         var finishAssisted = await client.PostAsJsonAsync("/api/auth/password-recovery/confirm", new
@@ -613,13 +618,7 @@ public sealed class AuthAndSessionTests
     [Fact]
     public async Task AuthPages_VerifyEmailGetDoesNotConsumeToken_AndPostVerifiesEmail()
     {
-        using var factory = new TestWebApplicationFactory
-        {
-            ExtraConfiguration = new Dictionary<string, string?>
-            {
-                ["Auth:MobileEmailVerificationUrlTemplate"] = "schoolmusic://verify-email?token={token}"
-            }
-        };
+        using var factory = new TestWebApplicationFactory();
         await factory.SeedRanksAsync();
         using var client = factory.CreateClient();
 
@@ -632,6 +631,8 @@ public sealed class AuthAndSessionTests
         Assert.Equal(HttpStatusCode.Created, registerResp.StatusCode);
 
         var sentEmail = Assert.Single(factory.EmailSink.GetMessages());
+        Assert.StartsWith("https://schoolmusic.test/verify-email?token=", sentEmail.ActionUrl);
+        Assert.DoesNotContain("schoolmusic://", sentEmail.HtmlBody);
         var token = ExtractTokenFromActionUrl(sentEmail.ActionUrl);
 
         // GET /verify-email nie może zwracać 401 ani zużywać tokenu (ochrona przed skanerami e-maili)
@@ -641,9 +642,10 @@ public sealed class AuthAndSessionTests
         Assert.True(getPageResp.Headers.CacheControl?.NoStore);
         var getHtml = await getPageResp.Content.ReadAsStringAsync();
         Assert.Contains($"value=\"{WebUtility.HtmlEncode(token)}\"", getHtml);
-        Assert.Contains($"schoolmusic://verify-email?token={Uri.EscapeDataString(token)}", getHtml);
+        Assert.Contains("Otwórz w aplikacji SchoolMusic", getHtml);
+        Assert.Contains($"href=\"schoolmusic://verify-email?token={Uri.EscapeDataString(token)}\"", getHtml);
 
-        // POST /verify-email potwierdza weryfikację, a ponowne użycie kończy się 400 HTML
+        // POST /verify-email potwierdza weryfikację, zwraca przycisk powrotu do aplikacji, a ponowne użycie kończy się 400 HTML
         var postVerifyResp = await client.PostAsync("/verify-email", new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["token"] = token
@@ -652,6 +654,8 @@ public sealed class AuthAndSessionTests
         Assert.Equal("text/html", postVerifyResp.Content.Headers.ContentType?.MediaType);
         var verifiedHtml = await postVerifyResp.Content.ReadAsStringAsync();
         Assert.Contains("html.verify@school.pl", verifiedHtml);
+        Assert.Contains(">Wróć do aplikacji SchoolMusic</a>", verifiedHtml);
+        Assert.Contains("href=\"schoolmusic://\"", verifiedHtml);
 
         var replayResp = await client.PostAsync("/verify-email", new FormUrlEncodedContent(new Dictionary<string, string>
         {
@@ -667,6 +671,72 @@ public sealed class AuthAndSessionTests
             password = "StrongPassword123!"
         });
         emailLoginResp.EnsureSuccessStatusCode();
+    }
+
+    [Fact]
+    public async Task AuthPages_DefaultMobileResetLinkAndApiConfirmWorkWithoutGetConsumption()
+    {
+        using var factory = new TestWebApplicationFactory();
+        var user = await factory.SeedUserAsync(
+            "mobile_reset_user",
+            "OldPassword123!",
+            rankId: 1,
+            email: "mobile.reset@school.pl",
+            emailVerified: true);
+        using var client = factory.CreateClient();
+
+        var regResp = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "mobile_verify_user",
+            password = "StrongPassword123!",
+            email = "mobile.verify@school.pl"
+        });
+        Assert.Equal(HttpStatusCode.Created, regResp.StatusCode);
+
+        var verifyEmail = Assert.Single(factory.EmailSink.GetMessages());
+        var verifyToken = ExtractTokenFromActionUrl(verifyEmail.ActionUrl);
+
+        // GET /verify-email z domyślną konfiguracją pokazuje link schoolmusic:// i NIE zużywa tokenu przed wywołaniem API z mobilki
+        var verifyPage = await client.GetAsync($"/verify-email?token={Uri.EscapeDataString(verifyToken)}");
+        verifyPage.EnsureSuccessStatusCode();
+        var verifyPageHtml = await verifyPage.Content.ReadAsStringAsync();
+        Assert.Contains($"href=\"schoolmusic://verify-email?token={Uri.EscapeDataString(verifyToken)}\"", verifyPageHtml);
+
+        var verifyApiResp = await client.PostAsJsonAsync("/api/auth/email/verify", new { token = verifyToken });
+        verifyApiResp.EnsureSuccessStatusCode();
+
+        factory.EmailSink.Clear();
+        var recoveryReq = await client.PostAsJsonAsync("/api/auth/password-recovery/request", new
+        {
+            identifier = user.Email
+        });
+        Assert.Equal(HttpStatusCode.Accepted, recoveryReq.StatusCode);
+
+        var resetEmail = Assert.Single(factory.EmailSink.GetMessages());
+        Assert.StartsWith("https://schoolmusic.test/reset-password?token=", resetEmail.ActionUrl);
+        Assert.DoesNotContain("schoolmusic://", resetEmail.HtmlBody);
+        var resetToken = ExtractTokenFromActionUrl(resetEmail.ActionUrl);
+
+        // GET /reset-password z domyślną konfiguracją pokazuje link schoolmusic://reset-password?token=... i NIE zużywa tokenu
+        var resetPage = await client.GetAsync($"/reset-password?token={Uri.EscapeDataString(resetToken)}");
+        resetPage.EnsureSuccessStatusCode();
+        var resetPageHtml = await resetPage.Content.ReadAsStringAsync();
+        Assert.Contains("Otwórz w aplikacji SchoolMusic", resetPageHtml);
+        Assert.Contains($"href=\"schoolmusic://reset-password?token={Uri.EscapeDataString(resetToken)}\"", resetPageHtml);
+
+        var apiConfirm = await client.PostAsJsonAsync("/api/auth/password-recovery/confirm", new
+        {
+            token = resetToken,
+            newPassword = "MobileNewPassword123!"
+        });
+        apiConfirm.EnsureSuccessStatusCode();
+
+        var loginResp = await client.PostAsJsonAsync("/api/auth/login", new
+        {
+            name = user.UserLogin,
+            password = "MobileNewPassword123!"
+        });
+        loginResp.EnsureSuccessStatusCode();
     }
 
     [Fact]
@@ -711,6 +781,7 @@ public sealed class AuthAndSessionTests
         var getHtml = await getResp.Content.ReadAsStringAsync();
         Assert.Contains($"value=\"{WebUtility.HtmlEncode(token)}\"", getHtml);
         Assert.DoesNotContain("javascript:", getHtml, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Otwórz w aplikacji SchoolMusic", getHtml);
 
         // Niezgodne hasła -> 400 HTML z zachowanym tokenem, bez zużycia tokenu
         var mismatchResp = await client.PostAsync("/reset-password", new FormUrlEncodedContent(new Dictionary<string, string>
@@ -733,6 +804,9 @@ public sealed class AuthAndSessionTests
         }));
         Assert.Equal(HttpStatusCode.OK, resetOkResp.StatusCode);
         Assert.Equal("text/html", resetOkResp.Content.Headers.ContentType?.MediaType);
+        var resetOkHtml = await resetOkResp.Content.ReadAsStringAsync();
+        Assert.Contains(">Wróć do aplikacji SchoolMusic</a>", resetOkHtml);
+        Assert.Contains("href=\"schoolmusic://\"", resetOkHtml);
 
         await ReadProblemAsync(
             await client.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = initialLogin.refreshToken }),
@@ -744,6 +818,85 @@ public sealed class AuthAndSessionTests
             password = "BrandNewPass123!"
         });
         newLoginResp.EnsureSuccessStatusCode();
+    }
+
+    [Fact]
+    public async Task AuthPages_WhenMobileDeepLinksDisabled_OmitsMobileButtonsAndCapabilitiesFlag()
+    {
+        using var factory = new TestWebApplicationFactory
+        {
+            ExtraConfiguration = new Dictionary<string, string?>
+            {
+                ["Auth:MobileDeepLinksEnabled"] = "false"
+            }
+        };
+        var adminUser = await factory.SeedUserAsync("dl_admin", "AdminPass123!", rankId: 3);
+        var targetUser = await factory.SeedUserAsync("dl_target", "UserPass123!", rankId: 1);
+        using var client = factory.CreateClient();
+
+        var caps = await (await client.GetAsync("/api/auth/capabilities"))
+            .Content.ReadFromJsonAsync<UsersController.AuthCapabilitiesDto>();
+        Assert.NotNull(caps);
+        Assert.False(caps.MobileDeepLinksEnabled);
+
+        var adminLogin = await (await client.PostAsJsonAsync("/api/auth/login", new
+        {
+            name = adminUser.UserLogin,
+            password = "AdminPass123!"
+        })).Content.ReadFromJsonAsync<UsersController.LoginResponseDto>();
+        Authorize(client, adminLogin!.jwtSecurityToken);
+
+        var issued = await (await client.PostAsync($"/api/users/{targetUser.Id}/reset-password", null))
+            .Content.ReadFromJsonAsync<AdminIssuedRecoveryDto>();
+        Assert.NotNull(issued);
+        Assert.Null(issued.MobileResetUrl);
+
+        client.DefaultRequestHeaders.Authorization = null;
+        var verifyHtml = await (await client.GetAsync("/verify-email?token=abc%2B123")).Content.ReadAsStringAsync();
+        Assert.DoesNotContain("Otwórz w aplikacji SchoolMusic", verifyHtml);
+        Assert.DoesNotContain("schoolmusic://", verifyHtml);
+
+        var resetHtml = await (await client.GetAsync($"/reset-password?token={Uri.EscapeDataString(issued.ResetToken)}")).Content.ReadAsStringAsync();
+        Assert.DoesNotContain("Otwórz w aplikacji SchoolMusic", resetHtml);
+        Assert.DoesNotContain("schoolmusic://", resetHtml);
+
+        var submitResetHtml = await (await client.PostAsync("/reset-password", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["token"] = issued.ResetToken,
+            ["newPassword"] = "DisabledDlPass123!",
+            ["confirmPassword"] = "DisabledDlPass123!"
+        }))).Content.ReadAsStringAsync();
+        Assert.DoesNotContain(">Wróć do aplikacji SchoolMusic</a>", submitResetHtml);
+        Assert.DoesNotContain("schoolmusic://", submitResetHtml);
+    }
+
+    [Fact]
+    public void AuthOptions_ActionUriAllowlist_AcceptsSchoolmusicAndHttpsAndRejectsUnsafeSchemes()
+    {
+        Assert.True(AuthOptions.IsSafeActionUri("schoolmusic://verify-email?token=abc%2B123"));
+        Assert.True(AuthOptions.IsSafeActionUri("schoolmusic://reset-password?token=xyz"));
+        Assert.True(AuthOptions.IsSafeActionUri("schoolmusic://"));
+        Assert.True(AuthOptions.IsSafeActionUri("https://schoolmusic.example/verify-email"));
+        Assert.True(AuthOptions.IsSafeActionUri("http://localhost:8080/reset-password"));
+
+        Assert.False(AuthOptions.IsSafeActionUri("javascript:alert(1)"));
+        Assert.False(AuthOptions.IsSafeActionUri("data:text/html,<script>alert(1)</script>"));
+        Assert.False(AuthOptions.IsSafeActionUri("vbscript:msgbox(1)"));
+        Assert.False(AuthOptions.IsSafeActionUri("file:///etc/passwd"));
+        Assert.False(AuthOptions.IsSafeActionUri("about:blank"));
+        Assert.False(AuthOptions.IsSafeActionUri("ftp://files.school.pl/x"));
+        Assert.False(AuthOptions.IsSafeActionUri("https://user:pass@school.pl/reset"));
+        Assert.False(AuthOptions.IsSafeActionUri("https:///missing-host"));
+        Assert.False(AuthOptions.IsSafeActionUri("/relative/path"));
+        Assert.False(AuthOptions.IsSafeActionUri("customscheme://open"));
+
+        Assert.True(AuthOptions.IsSafeActionUri("customscheme://open", ["customscheme"]));
+        Assert.False(AuthOptions.IsSafeActionUri("javascript:alert(1)", ["javascript"]));
+
+        var opts = new AuthOptions();
+        Assert.Equal("schoolmusic://verify-email?token=a%2Bb%2Fc", opts.BuildMobileEmailVerificationUrl("a+b/c"));
+        Assert.Equal("schoolmusic://reset-password?token=a%2Bb%2Fc", opts.BuildMobilePasswordResetUrl("a+b/c"));
+        Assert.Equal("schoolmusic://", opts.BuildMobileAppReturnUrl());
     }
 
     [Fact]

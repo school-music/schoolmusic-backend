@@ -73,10 +73,23 @@ echo "  GET /api/spotify-playback/callback -> HTTP ${callback_code}"
 test "${callback_code}" = "400"
 
 for auth_page in "/reset-password?token=smoke-check" "/verify-email?token=smoke-check"; do
-  page_code="$(curl -sS -o /dev/null -w "%{http_code}" "http://127.0.0.1:${API_PORT}${auth_page}")"
+  page_body="$(curl -fsS -w "\n%{http_code}" "http://127.0.0.1:${API_PORT}${auth_page}")"
+  page_code="${page_body##*$'\n'}"
+  page_html="${page_body%$'\n'*}"
   echo "  GET ${auth_page} -> HTTP ${page_code}"
   test "${page_code}" = "200"
+  case "${auth_page}" in
+    /reset-password*)
+      [[ "${page_html}" == *"schoolmusic://reset-password?token=smoke-check"* ]]
+      ;;
+    /verify-email*)
+      [[ "${page_html}" == *"schoolmusic://verify-email?token=smoke-check"* ]]
+      ;;
+  esac
 done
+
+capabilities_json="$(curl -fsS "http://127.0.0.1:${API_PORT}/api/auth/capabilities")"
+[[ "${capabilities_json}" == *'"mobileDeepLinksEnabled":true'* ]]
 
 echo "[verify-compose] Verifying MariaDB login, refresh rotation, reuse detection, and logout..."
 extract_json_field() {

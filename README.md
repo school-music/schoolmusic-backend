@@ -197,8 +197,9 @@ Konfiguracja aplikacji zarządzana jest przez zmienne środowiskowe (zgodnie ze 
 | `Auth__PublicBaseUrl` | `http://localhost:8080` | Publiczny bazowy URL używany w linkach weryfikacji i resetu hasła (na produkcji docelowy host HTTPS) |
 | `Auth__PasswordResetUrlTemplate` | `{baseUrl}/reset-password?token={token}` | Szablon URL linku resetu hasła wysyłanego e-mailem |
 | `Auth__EmailVerificationUrlTemplate` | `{baseUrl}/verify-email?token={token}` | Szablon URL linku weryfikacji e-maila wysyłanego e-mailem |
-| `Auth__MobilePasswordResetUrlTemplate` | *(puste)* | Opcjonalny deep link aplikacji mobilnej na stronie `/reset-password` (np. `schoolmusic://reset-password?token={token}`) |
-| `Auth__MobileEmailVerificationUrlTemplate` | *(puste)* | Opcjonalny deep link aplikacji mobilnej na stronie `/verify-email` (np. `schoolmusic://verify-email?token={token}`) |
+| `Auth__MobileDeepLinksEnabled` | `true` | Włącza przyciski otwarcia w aplikacji mobilnej na stronach `/verify-email` i `/reset-password` |
+| `Auth__MobilePasswordResetUrlTemplate` | `schoolmusic://reset-password?token={token}` | Deep link aplikacji mobilnej na stronie `/reset-password` |
+| `Auth__MobileEmailVerificationUrlTemplate` | `schoolmusic://verify-email?token={token}` | Deep link aplikacji mobilnej na stronie `/verify-email` |
 | `Smtp__Enabled` | `false` | Włącza wysyłkę wiadomości e-mail przez serwer SMTP na produkcji |
 | `Smtp__Host` | *(opcjonalne)* | Adres hosta serwera SMTP (wymagany przy `Smtp:Enabled=true`) |
 | `Scheduler__Enabled` | `true` | Czy ta instancja steruje automatycznym odtwarzaniem; tylko jedna instancja może mieć `true` |
@@ -209,6 +210,8 @@ Konfiguracja aplikacji zarządzana jest przez zmienne środowiskowe (zgodnie ze 
 | `Spotify__RedirectUri` | `http://localhost:8080/api/spotify-playback/callback` | Callback autoryzacji Spotify OAuth |
 | `Spotify__DeviceName` | `PA Spotify` | Nazwa urządzenia Spotify Connect radiowęzła |
 | `Spotify__TokenEncryptionKey` | *(opcjonalne)* | Klucz szyfrowania zapisanego tokenu Spotify |
+
+> **Deep linki mobilne (`schoolmusic://`):** wiadomości e-mail zawierają wyłącznie publiczne linki HTTPS spod `AUTH_PUBLIC_BASE_URL` (`/verify-email?token=...`, `/reset-password?token=...`), ponieważ klienci poczty często blokują niestandardowe schematy URI. Strony WWW wyświetlają przycisk **"Otwórz w aplikacji SchoolMusic"** kierujący na `schoolmusic://verify-email?token={token}` lub `schoolmusic://reset-password?token={token}`, a formularz w przeglądarce służy jako fallback na komputerze. Ustaw `AUTH_MOBILE_DEEP_LINKS_ENABLED=false`, aby wyłączyć te przyciski.
 
 ---
 
