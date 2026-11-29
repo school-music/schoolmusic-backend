@@ -170,6 +170,7 @@ namespace schoolmusic_backend.Services
         private readonly IQueueMutationLock _mutationLock;
         private readonly TimeProvider _timeProvider;
         private readonly IVotingTargetService _votingTargetService;
+        private readonly IPresentationModeService? _presentationMode;
         private readonly ILogger<QueueService>? _logger;
 
         public QueueService(
@@ -181,7 +182,8 @@ namespace schoolmusic_backend.Services
             IQueueMutationLock? mutationLock = null,
             TimeProvider? timeProvider = null,
             ILogger<QueueService>? logger = null,
-            IVotingTargetService? votingTargetService = null)
+            IVotingTargetService? votingTargetService = null,
+            IPresentationModeService? presentationMode = null)
         {
             _context = context;
             _redis = redis;
@@ -191,7 +193,8 @@ namespace schoolmusic_backend.Services
             _mutationLock = mutationLock ?? DefaultMutationLock;
             _timeProvider = timeProvider ?? TimeProvider.System;
             _logger = logger;
-            _votingTargetService = votingTargetService ?? new VotingTargetService(context, configuration, _timeProvider);
+            _presentationMode = presentationMode;
+            _votingTargetService = votingTargetService ?? new VotingTargetService(context, configuration, _timeProvider, _presentationMode);
         }
 
         /// <summary>
@@ -341,6 +344,7 @@ namespace schoolmusic_backend.Services
                 return ServiceResult<object>.Forbidden("Twoje konto zostało zablokowane i nie ma uprawnień do zgłaszania utworów.");
             }
 
+            bool databaseOnly = _presentationMode?.IsDatabaseOnlyTracksEnabled == true;
             Song? song = null;
             if (dto.SongId.HasValue)
             {
@@ -348,6 +352,11 @@ namespace schoolmusic_backend.Services
             }
             else if (!string.IsNullOrWhiteSpace(dto.SpotifyId))
             {
+                if (databaseOnly)
+                {
+                    return ServiceResult<object>.BadRequest("W trybie prezentacji można zgłaszać wyłącznie utwory znajdujące się w bazie danych.");
+                }
+
                 var normalizedSpotifyId = SpotifyTrackImporter.NormalizeSpotifyTrackId(dto.SpotifyId);
                 song = await _context.Songs.Include(s => s.Artist)
                     .FirstOrDefaultAsync(s => s.SpotifyId == normalizedSpotifyId || s.SpotifyId == dto.SpotifyId);
@@ -374,7 +383,7 @@ namespace schoolmusic_backend.Services
                 }
                 song ??= await candidateQuery.FirstOrDefaultAsync();
 
-                if (song == null && !string.IsNullOrWhiteSpace(dto.Artist))
+                if (song == null && !string.IsNullOrWhiteSpace(dto.Artist) && !databaseOnly)
                 {
                     var artistName = dto.Artist.Trim();
                     var artist = await _context.Artists.FirstOrDefaultAsync(a => a.Name.ToLower() == artistName.ToLower());
@@ -403,9 +412,16 @@ namespace schoolmusic_backend.Services
                 }
             }
 
-            if (song == null)
+            if (song == null || (databaseOnly && !song.IsActive))
             {
-                return ServiceResult<object>.NotFound("Nie znaleziono utworu w bazie danych ani w Spotify.");
+                return ServiceResult<object>.NotFound(databaseOnly
+                    ? "Nie znaleziono aktywnego utworu w bazie danych."
+                    : "Nie znaleziono utworu w bazie danych ani w Spotify.");
+            }
+
+            if (databaseOnly && string.IsNullOrWhiteSpace(song.SongUrl))
+            {
+                return ServiceResult<object>.BadRequest("Wybrany utwór nie posiada adresu audio (SongUrl) do odtworzenia przez LibVLC.");
             }
 
             bool isSongBlacklisted = await _context.SongBlacklists.AnyAsync(sb => sb.SongId == song.Id);
@@ -416,17 +432,10 @@ namespace schoolmusic_backend.Services
                 return ServiceResult<object>.BadRequest("Ten utwór lub wykonawca znajduje się na czarnej liście i nie może być odtwarzany.");
             }
 
-            var lastPlayed = await _context.Histories
-                .Where(h => h.SongId == song.Id)
-                .OrderByDescending(h => h.PlayedAt)
-                .FirstOrDefaultAsync();
-
-            var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
-            if (lastPlayed != null && lastPlayed.PlayedAt > utcNow.AddHours(-SongCooldownHours))
+            bool ignoreCooldown = _presentationMode?.ShouldIgnoreSongCooldown == true;
+            if (!ignoreCooldown && await GetCooldownErrorAsync(song.Id) is { } cooldownMessage)
             {
-                var remaining = lastPlayed.PlayedAt.AddHours(SongCooldownHours) - utcNow;
-                var hours = Math.Max(1, (int)Math.Ceiling(remaining.TotalHours));
-                return ServiceResult<object>.BadRequest($"Ten utwór był niedawno odtwarzany na radiowęźle ({lastPlayed.PlayedAt:dd.MM HH:mm}). Będzie dostępny do ponownego zgłoszenia za ok. {hours} godz.");
+                return ServiceResult<object>.BadRequest(cooldownMessage);
             }
 
             int targetBreakId;
@@ -484,7 +493,7 @@ namespace schoolmusic_backend.Services
             await using var mutationLock = await _mutationLock.AcquireAsync(targetBreakId);
 
             var greenlistEntry = await _context.SongGreenlists.FirstOrDefaultAsync(g => g.SongId == song.Id);
-            if (greenlistEntry != null)
+            if (greenlistEntry != null || databaseOnly)
             {
                 bool alreadyQueued = await _context.QueueItems
                     .AnyAsync(q => q.BreakId == targetBreakId && q.SongId == song.Id);
@@ -509,7 +518,7 @@ namespace schoolmusic_backend.Services
                         BreakId = targetBreakId,
                         SongId = song.Id,
                         UserId = currentUserId,
-                        GreenlistId = greenlistEntry.Id,
+                        GreenlistId = greenlistEntry?.Id,
                         ModerationStatus = "approved",
                         Status = QueueItemStatuses.Queued,
                         OrderIndex = currentMaxOrder + 1
@@ -549,7 +558,9 @@ namespace schoolmusic_backend.Services
 
                 return ServiceResult<object>.Created(new ProposeSongApprovedDto(
                     Status: "approved",
-                    Message: "Utwór znajduje się na zielonej liście i został automatycznie zatwierdzony do kolejki!",
+                    Message: greenlistEntry != null
+                        ? "Utwór znajduje się na zielonej liście i został automatycznie zatwierdzony do kolejki!"
+                        : "Utwór z bazy danych został dodany do kolejki w trybie prezentacji!",
                     QueueItemId: queueItem.Id,
                     BreakId: targetBreakId,
                     BreakNumber: targetBreakEntity.BreakNumber,
@@ -700,37 +711,61 @@ namespace schoolmusic_backend.Services
                     if (await _votingTargetService.IsVotingClosedForBreakAsync(breakEntity))
                         return ServiceResult<object>.BadRequest("Głosowanie na tę przerwę dobiegło już końca.");
 
+                    bool databaseOnly = _presentationMode?.IsDatabaseOnlyTracksEnabled == true;
+                    bool ignoreCooldown = _presentationMode?.ShouldIgnoreSongCooldown == true;
                     QueueItem? targetQueueItem;
                     if (dto.QueueItemId.HasValue)
                     {
                         targetQueueItem = await _context.QueueItems
                             .FirstOrDefaultAsync(q => q.Id == dto.QueueItemId.Value && q.BreakId == targetBreakId);
+
+                        if (targetQueueItem != null && databaseOnly)
+                        {
+                            var queuedSong = await _context.Songs.FindAsync(targetQueueItem.SongId);
+                            if (queuedSong == null || !queuedSong.IsActive || string.IsNullOrWhiteSpace(queuedSong.SongUrl))
+                            {
+                                return ServiceResult<object>.BadRequest("W trybie prezentacji można głosować wyłącznie na aktywne utwory z bazy danych posiadające link audio (SongUrl).");
+                            }
+                        }
                     }
                     else
                     {
                         var songId = dto.SongId!.Value;
+                        var song = await _context.Songs.FirstOrDefaultAsync(s => s.Id == songId);
+                        if (song == null || (databaseOnly && !song.IsActive))
+                        {
+                            return ServiceResult<object>.NotFound("Nie znaleziono utworu o podanym identyfikatorze w bazie danych.");
+                        }
+
                         var greenlistEntry = await _context.SongGreenlists
                             .FirstOrDefaultAsync(g => g.SongId == songId);
-                        if (greenlistEntry == null)
+                        if (!databaseOnly && greenlistEntry == null)
                         {
                             return ServiceResult<object>.BadRequest("Ten utwór nie znajduje się na zielonej liście. Możesz go zgłosić do weryfikacji przez moderatora.");
                         }
 
+                        if (databaseOnly)
+                        {
+                            bool blacklisted = await _context.SongBlacklists.AnyAsync(sb => sb.SongId == songId)
+                                || await _context.ArtistBlacklists.AnyAsync(ab => ab.ArtistId == song.ArtistId);
+                            if (blacklisted)
+                            {
+                                return ServiceResult<object>.BadRequest("Ten utwór lub wykonawca znajduje się na czarnej liście i nie może być odtwarzany.");
+                            }
+                            if (string.IsNullOrWhiteSpace(song.SongUrl))
+                            {
+                                return ServiceResult<object>.BadRequest("Wybrany utwór nie posiada adresu audio (SongUrl) do odtworzenia przez LibVLC.");
+                            }
+                        }
+
                         targetQueueItem = await _context.QueueItems
+                            .Include(q => q.Song)
                             .FirstOrDefaultAsync(q => q.BreakId == targetBreakId && q.SongId == songId);
                         if (targetQueueItem == null)
                         {
-                            var lastPlayed = await _context.Histories
-                                .Where(h => h.SongId == songId)
-                                .OrderByDescending(h => h.PlayedAt)
-                                .FirstOrDefaultAsync();
-
-                            var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
-                            if (lastPlayed != null && lastPlayed.PlayedAt > utcNow.AddHours(-SongCooldownHours))
+                            if (!ignoreCooldown && await GetCooldownErrorAsync(songId) is { } cooldownMessage)
                             {
-                                var remaining = lastPlayed.PlayedAt.AddHours(SongCooldownHours) - utcNow;
-                                var hours = Math.Max(1, (int)Math.Ceiling(remaining.TotalHours));
-                                return ServiceResult<object>.BadRequest($"Ten utwór był niedawno odtwarzany na radiowęźle ({lastPlayed.PlayedAt:dd.MM HH:mm}). Będzie dostępny za ok. {hours} godz.");
+                                return ServiceResult<object>.BadRequest(cooldownMessage);
                             }
 
                             int currentMaxOrder = await _context.QueueItems
@@ -741,7 +776,7 @@ namespace schoolmusic_backend.Services
                                 BreakId = targetBreakId,
                                 SongId = songId,
                                 UserId = currentUserId,
-                                GreenlistId = greenlistEntry.Id,
+                                GreenlistId = greenlistEntry?.Id,
                                 ModerationStatus = "approved",
                                 Status = QueueItemStatuses.Queued,
                                 OrderIndex = currentMaxOrder + 1
@@ -936,6 +971,24 @@ namespace schoolmusic_backend.Services
                 TotalClearedTracks: totalClearedTracks,
                 ArchivedTracks: playedTracksInfo
             ));
+        }
+
+        private async Task<string?> GetCooldownErrorAsync(int songId)
+        {
+            var lastPlayed = await _context.Histories
+                .Where(h => h.SongId == songId)
+                .OrderByDescending(h => h.PlayedAt)
+                .FirstOrDefaultAsync();
+
+            var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
+            if (lastPlayed != null && lastPlayed.PlayedAt > utcNow.AddHours(-SongCooldownHours))
+            {
+                var remaining = lastPlayed.PlayedAt.AddHours(SongCooldownHours) - utcNow;
+                var hours = Math.Max(1, (int)Math.Ceiling(remaining.TotalHours));
+                return $"Ten utwór był niedawno odtwarzany na radiowęźle ({lastPlayed.PlayedAt:dd.MM HH:mm}). Będzie dostępny za ok. {hours} godz.";
+            }
+
+            return null;
         }
 
         private static ProposedSongMetadataDto ToProposedSongMetadata(Song song)

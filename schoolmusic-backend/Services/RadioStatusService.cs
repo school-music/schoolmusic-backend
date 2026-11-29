@@ -69,11 +69,16 @@ namespace schoolmusic_backend.Services
     {
         private readonly schoolmusicContext _context;
         private readonly TimeProvider _timeProvider;
+        private readonly IPresentationModeService? _presentationMode;
 
-        public RadioStatusService(schoolmusicContext context, TimeProvider? timeProvider = null)
+        public RadioStatusService(
+            schoolmusicContext context,
+            TimeProvider? timeProvider = null,
+            IPresentationModeService? presentationMode = null)
         {
             _context = context;
             _timeProvider = timeProvider ?? TimeProvider.System;
+            _presentationMode = presentationMode;
         }
 
         public async Task<object> GetNowPlayingAsync() => await GetNowPlayingDtoAsync();
@@ -82,10 +87,13 @@ namespace schoolmusic_backend.Services
         {
             var now = _timeProvider.GetLocalNow().DateTime;
             var today = DateOnly.FromDateTime(now);
+            bool presentationEnabled = _presentationMode?.IsEnabled ?? false;
 
-            var activeExceptionDay = await _context.ExceptionDays
-                .Where(e => e.StartDate <= today && today <= e.EndDate)
-                .FirstOrDefaultAsync();
+            var activeExceptionDay = presentationEnabled
+                ? null
+                : await _context.ExceptionDays
+                    .Where(e => e.StartDate <= today && today <= e.EndDate)
+                    .FirstOrDefaultAsync();
 
             if (activeExceptionDay != null)
             {
@@ -98,9 +106,16 @@ namespace schoolmusic_backend.Services
                     BreakInfo: null);
             }
 
-            var allBreaks = await _context.Breaks.OrderBy(b => b.BreakNumber).ToListAsync();
+            var breaksForToday = await _context.Breaks
+                .Where(b => b.BreakDate == today)
+                .OrderBy(b => b.BreakNumber)
+                .ToListAsync();
 
-            var todayBreaks = allBreaks.Select(b => new
+            var sourceBreaks = breaksForToday.Count > 0
+                ? breaksForToday
+                : await _context.Breaks.OrderBy(b => b.BreakNumber).ToListAsync();
+
+            var todayBreaks = sourceBreaks.Select(b => new
             {
                 Entity = b,
                 StartAt = today.ToDateTime(TimeOnly.FromDateTime(b.StartAt)),
@@ -127,6 +142,14 @@ namespace schoolmusic_backend.Services
                     if (!isMusicAllowed)
                     {
                         muteReason = exceptionBreak.Description ?? "Wyjątek kalendarzowy";
+                    }
+                }
+                else if (presentationEnabled)
+                {
+                    isMusicAllowed = currentBreak.Entity.MusicEnabled;
+                    if (!isMusicAllowed)
+                    {
+                        muteReason = "Wyłączona w konfiguracji przerwy";
                     }
                 }
                 else
@@ -186,37 +209,54 @@ namespace schoolmusic_backend.Services
                         BreakInfo: breakInfo);
                 }
 
-                var topTrack = await _context.QueueItems
-                    .Where(q => q.BreakId == currentBreak.Entity.Id && (q.ModerationStatus == "approved" || q.ModerationStatus == null))
-                    .Include(q => q.Song)
-                        .ThenInclude(s => s.Artist)
-                    .Include(q => q.User)
-                    .Include(q => q.Votes)
-                    .OrderByDescending(q => q.Votes.Count)
-                    .ThenBy(q => q.OrderIndex)
-                    .FirstOrDefaultAsync();
+                var playbackState = await _context.PlaybackStates
+                    .AsNoTracking()
+                    .Include(p => p.CurrentQueueItem!)
+                        .ThenInclude(q => q.Song)
+                            .ThenInclude(s => s.Artist)
+                    .Include(p => p.CurrentQueueItem!)
+                        .ThenInclude(q => q.User)
+                    .Include(p => p.CurrentQueueItem!)
+                        .ThenInclude(q => q.Votes)
+                    .FirstOrDefaultAsync(p => p.Id == 1);
+
+                var currentOrTopTrack = playbackState?.CurrentQueueItem?.BreakId == currentBreak.Entity.Id
+                    ? playbackState.CurrentQueueItem
+                    : await _context.QueueItems
+                        .Where(q => q.BreakId == currentBreak.Entity.Id &&
+                            (q.ModerationStatus == "approved" || q.ModerationStatus == null) &&
+                            q.Status != QueueItemStatuses.Played &&
+                            q.Status != QueueItemStatuses.Skipped)
+                        .Include(q => q.Song)
+                            .ThenInclude(s => s.Artist)
+                        .Include(q => q.User)
+                        .Include(q => q.Votes)
+                        .OrderByDescending(q => q.Status == QueueItemStatuses.Playing)
+                        .ThenByDescending(q => q.Votes.Count)
+                        .ThenBy(q => q.OrderIndex)
+                        .FirstOrDefaultAsync();
 
                 return new RadioNowPlayingResponseDto(
-                    IsPlaying: topTrack != null,
+                    IsPlaying: currentOrTopTrack != null,
                     IsMuted: false,
                     Reason: null,
-                    Message: topTrack != null
+                    Message: currentOrTopTrack != null
                         ? $"Trwa odtwarzanie na przerwie nr {currentBreak.Entity.BreakNumber}"
                         : "Trwa przerwa, ale kolejka utworów jest pusta.",
-                    CurrentTrack: topTrack == null ? null : new RadioCurrentTrackDto(
-                        QueueItemId: topTrack.Id,
-                        SongId: topTrack.SongId,
-                        Title: topTrack.Song.Title,
-                        ArtistId: topTrack.Song.ArtistId,
-                        ArtistName: topTrack.Song.Artist?.Name ?? "Nieznany wykonawca",
-                        Cover: topTrack.Song.Cover,
-                        DurationMs: topTrack.Song.DurationMs,
-                        Genre: topTrack.Song.Genre,
-                        Source: topTrack.Song.Source,
-                        SongUrl: topTrack.Song.SongUrl,
-                        SpotifyId: topTrack.Song.SpotifyId,
-                        VotesCount: topTrack.Votes.Count,
-                        SubmittedBy: topTrack.User?.UserLogin ?? "Uczeń"),
+                    CurrentTrack: currentOrTopTrack == null ? null : new RadioCurrentTrackDto(
+                        QueueItemId: currentOrTopTrack.Id,
+                        SongId: currentOrTopTrack.SongId,
+                        Title: currentOrTopTrack.Song.Title,
+                        ArtistId: currentOrTopTrack.Song.ArtistId,
+                        ArtistName: currentOrTopTrack.Song.Artist?.Name ?? "Nieznany wykonawca",
+                        Cover: currentOrTopTrack.Song.Cover,
+                        DurationMs: currentOrTopTrack.Song.DurationMs,
+                        Genre: currentOrTopTrack.Song.Genre,
+                        Source: currentOrTopTrack.Song.Source,
+                        SongUrl: currentOrTopTrack.Song.SongUrl,
+                        SpotifyId: currentOrTopTrack.Song.SpotifyId,
+                        VotesCount: currentOrTopTrack.Votes.Count,
+                        SubmittedBy: currentOrTopTrack.User?.UserLogin ?? "Uczeń"),
                     BreakInfo: breakInfo);
             }
 

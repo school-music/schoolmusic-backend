@@ -47,7 +47,8 @@ public interface IVotingTargetService
 public sealed class VotingTargetService(
     schoolmusicContext context,
     IConfiguration? configuration = null,
-    TimeProvider? timeProvider = null) : IVotingTargetService
+    TimeProvider? timeProvider = null,
+    IPresentationModeService? presentationMode = null) : IVotingTargetService
 {
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
 
@@ -57,7 +58,11 @@ public sealed class VotingTargetService(
         var now = serverNowOffset.DateTime;
         var today = DateOnly.FromDateTime(now);
         var timeZoneId = _timeProvider.LocalTimeZone.Id;
-        bool allowOutside = configuration?.GetValue<bool>("Voting:AllowVotingOutsideSchedule") ?? false;
+        bool presentationEnabled = presentationMode?.IsEnabled ?? false;
+        bool closeOnBreakStart = presentationMode?.ShouldCloseVotingOnBreakStart ?? false;
+        bool allowOutside = (configuration?.GetValue<bool>("Voting:AllowVotingOutsideSchedule") ?? false) || presentationEnabled;
+        bool bypassExceptionDays = configuration?.GetValue<bool>("Voting:AllowVotingOutsideSchedule") ?? false;
+        bool unrestrictedOutsideSchedule = bypassExceptionDays && !closeOnBreakStart;
 
         if (requestedBreakId.HasValue)
         {
@@ -82,7 +87,7 @@ public sealed class VotingTargetService(
                     AllowVotingOutsideSchedule: allowOutside);
             }
 
-            var eval = await EvaluateBreakInternalAsync(requested, now, today, allowOutside, cancellationToken);
+            var eval = await EvaluateBreakInternalAsync(requested, now, today, unrestrictedOutsideSchedule, presentationEnabled, cancellationToken);
             return new VotingTargetDto(
                 EligibleBreakId: eval.IsOpen ? eval.BreakEntity.Id : null,
                 BreakId: eval.BreakEntity.Id,
@@ -97,7 +102,7 @@ public sealed class VotingTargetService(
                 Status: eval.Status,
                 ReasonCode: eval.ReasonCode,
                 Reason: eval.Reason,
-                AllowVotingOutsideSchedule: allowOutside);
+                AllowVotingOutsideSchedule: unrestrictedOutsideSchedule);
         }
 
         var exceptionDay = await context.ExceptionDays.AsNoTracking()
@@ -112,7 +117,7 @@ public sealed class VotingTargetService(
         sbyte weekday = GetIsoWeekday(now);
         bool isWeekend = weekday >= 6;
 
-        if (!allowOutside && exceptionDay != null)
+        if (!bypassExceptionDays && exceptionDay != null)
         {
             bool isDayOff = string.Equals(exceptionDay.DayType, "day_off", StringComparison.OrdinalIgnoreCase);
             return new VotingTargetDto(
@@ -183,10 +188,10 @@ public sealed class VotingTargetService(
         var evaluations = new List<BreakVotingEvaluation>(scheduleBreaks.Count);
         foreach (var candidate in scheduleBreaks)
         {
-            evaluations.Add(await EvaluateBreakInternalAsync(candidate, now, today, allowOutside, cancellationToken));
+            evaluations.Add(await EvaluateBreakInternalAsync(candidate, now, today, unrestrictedOutsideSchedule, presentationEnabled, cancellationToken));
         }
 
-        if (allowOutside)
+        if (unrestrictedOutsideSchedule)
         {
             var preferred = evaluations.FirstOrDefault(e => e.MusicEnabled && e.EndsAt > serverNowOffset)
                 ?? evaluations.FirstOrDefault(e => e.MusicEnabled)
@@ -282,31 +287,35 @@ public sealed class VotingTargetService(
 
         var now = _timeProvider.GetLocalNow().DateTime;
         var today = DateOnly.FromDateTime(now);
-        bool allowOutside = configuration?.GetValue<bool>("Voting:AllowVotingOutsideSchedule") ?? false;
+        bool presentationEnabled = presentationMode?.IsEnabled ?? false;
+        bool closeOnBreakStart = presentationMode?.ShouldCloseVotingOnBreakStart ?? false;
+        bool unrestrictedOutsideSchedule = (configuration?.GetValue<bool>("Voting:AllowVotingOutsideSchedule") ?? false) && !closeOnBreakStart;
 
-        return await EvaluateBreakInternalAsync(breakEntity, now, today, allowOutside, cancellationToken);
+        return await EvaluateBreakInternalAsync(breakEntity, now, today, unrestrictedOutsideSchedule, presentationEnabled, cancellationToken);
     }
 
     public async Task<bool> IsVotingClosedForBreakAsync(Break breakEntity, CancellationToken cancellationToken = default)
     {
+        bool presentationEnabled = presentationMode?.IsEnabled ?? false;
+        bool closeOnBreakStart = presentationMode?.ShouldCloseVotingOnBreakStart ?? false;
         bool allowOutside = configuration?.GetValue<bool>("Voting:AllowVotingOutsideSchedule") ?? false;
-        if (allowOutside)
+        if (allowOutside && !closeOnBreakStart)
         {
             return false;
         }
 
         var now = _timeProvider.GetLocalNow().DateTime;
         var today = DateOnly.FromDateTime(now);
-        var evaluation = await EvaluateBreakInternalAsync(breakEntity, now, today, allowOutside: false, cancellationToken);
+        var evaluation = await EvaluateBreakInternalAsync(breakEntity, now, today, allowOutside: false, presentationEnabled, cancellationToken);
 
-        // Zachowujemy możliwość głosowania/zgłaszania na kolejny cykl po zakończeniu przerwy,
-        // natomiast blokujemy w oknie od cutoff do EndsAt lub gdy dzień/przerwa jest wyciszona przez wyjątek.
+        // Zachowujemy możliwość głosowania/zgłaszania na kolejny cykl po zakończeniu przerwy w normalnym trybie,
+        // natomiast w trybie prezentacji zamykamy także zakończone przerwy.
         if (evaluation.ReasonCode is "holiday" or "no_music_day" or "break_muted" or "voting_cutoff_passed")
         {
             return true;
         }
 
-        return false;
+        return closeOnBreakStart && evaluation.ReasonCode == "after_hours";
     }
 
     private async Task<BreakVotingEvaluation> EvaluateBreakInternalAsync(
@@ -314,6 +323,7 @@ public sealed class VotingTargetService(
         DateTime now,
         DateOnly today,
         bool allowOutside,
+        bool presentationEnabled,
         CancellationToken cancellationToken)
     {
         var startLocal = today.ToDateTime(TimeOnly.FromDateTime(breakEntity.StartAt));
@@ -331,7 +341,7 @@ public sealed class VotingTargetService(
         var endsAtOffset = ToSchoolOffset(endLocal);
         var cutoffOffset = ToSchoolOffset(cutoffLocal);
 
-        var (musicEnabled, muteReason) = await ResolveMusicEnabledAsync(today, GetIsoWeekday(now), breakEntity, cancellationToken);
+        var (musicEnabled, muteReason) = await ResolveMusicEnabledAsync(today, GetIsoWeekday(now), breakEntity, presentationEnabled, cancellationToken);
 
         if (allowOutside)
         {
@@ -348,9 +358,11 @@ public sealed class VotingTargetService(
                 Reason: $"Głosowanie na przerwę nr {breakEntity.BreakNumber} jest otwarte (tryb poza harmonogramem).");
         }
 
-        var exceptionDay = await context.ExceptionDays.AsNoTracking()
-            .Where(e => e.StartDate <= today && today <= e.EndDate)
-            .FirstOrDefaultAsync(cancellationToken);
+        var exceptionDay = presentationEnabled
+            ? null
+            : await context.ExceptionDays.AsNoTracking()
+                .Where(e => e.StartDate <= today && today <= e.EndDate)
+                .FirstOrDefaultAsync(cancellationToken);
 
         if (exceptionDay != null)
         {
@@ -432,6 +444,7 @@ public sealed class VotingTargetService(
         DateOnly today,
         sbyte weekday,
         Break breakEntity,
+        bool presentationEnabled,
         CancellationToken cancellationToken)
     {
         var exceptionBreak = await context.ExceptionBreaks.AsNoTracking()
@@ -439,6 +452,11 @@ public sealed class VotingTargetService(
         if (exceptionBreak != null)
         {
             return (exceptionBreak.MusicEnabled, exceptionBreak.MusicEnabled ? null : exceptionBreak.Description ?? "Wyjątek kalendarzowy.");
+        }
+
+        if (presentationEnabled)
+        {
+            return (breakEntity.MusicEnabled, breakEntity.MusicEnabled ? null : "Muzyka wyłączona w konfiguracji przerwy.");
         }
 
         var weeklyBreak = await context.WeeklyBreakSettings.AsNoTracking()

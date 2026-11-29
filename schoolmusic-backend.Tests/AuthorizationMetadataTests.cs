@@ -21,6 +21,7 @@ public sealed class AuthorizationMetadataTests
         "GET api/breaks",
         "GET api/breaks/current-status",
         "GET api/player/status",
+        "GET api/presentation",
         "GET api/queue",
         "GET api/queue/break/{breakId:int}",
         "GET api/queue/break/{breakId:int}/plan",

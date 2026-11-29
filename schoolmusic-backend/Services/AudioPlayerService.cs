@@ -52,6 +52,11 @@ namespace schoolmusic_backend.Services
     {
         private static readonly Lock CoreInitLock = new();
         private static bool _coreInitialized;
+        private static readonly HttpClient SharedHttpClient = new() { Timeout = TimeSpan.FromSeconds(30) };
+        private static readonly HashSet<string> SupportedMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".mp3", ".mp4", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".webm", ".mkv"
+        };
 
         private readonly LibVLCSharp.Shared.LibVLC _libVLC;
         private readonly MediaPlayer _mediaPlayer;
@@ -59,6 +64,7 @@ namespace schoolmusic_backend.Services
         private readonly ILogger<AudioPlayerService> _logger;
         private readonly object _lock = new();
 
+        private long _playbackGeneration;
         private string _currentSource = "None";
         private string? _currentTitle;
         private string? _currentArtist;
@@ -87,12 +93,18 @@ namespace schoolmusic_backend.Services
             // Eventy LibVLC
             _mediaPlayer.EndReached += (s, e) =>
             {
+                var generation = Interlocked.Read(ref _playbackGeneration);
                 Task.Run(async () =>
                 {
                     try
                     {
                         lock (_lock)
                         {
+                            if (generation != Interlocked.Read(ref _playbackGeneration))
+                            {
+                                return;
+                            }
+
                             _currentSource = "None";
                             _currentTitle = null;
                             _currentArtist = null;
@@ -110,16 +122,26 @@ namespace schoolmusic_backend.Services
 
             _mediaPlayer.EncounteredError += (s, e) =>
             {
+                var generation = Interlocked.Read(ref _playbackGeneration);
                 Task.Run(async () =>
                 {
                     try
                     {
                         lock (_lock)
                         {
+                            if (generation != Interlocked.Read(ref _playbackGeneration))
+                            {
+                                return;
+                            }
+
                             _currentSource = "None";
+                            _currentTitle = null;
+                            _currentArtist = null;
+                            CleanupTempCacheFileLocked();
                         }
                         _logger.LogError("LibVLC zgłosił błąd lokalnego odtwarzania.");
                         await BroadcastPlaybackStatusAsync();
+                        MediaEnded?.Invoke();
                     }
                     catch (Exception ex)
                     {
@@ -246,16 +268,11 @@ namespace schoolmusic_backend.Services
                 {
                     // Bezpieczne pobranie strumienia do unikalnego pliku tymczasowego na dysku
                     // Rozwiązuje błędy 'cache_read stream error: cannot pre fill buffer' i demux w LibVLC
-                    newTempCacheFile = Path.Combine(Path.GetTempPath(), $"schoolmusic_stream_{Guid.NewGuid():N}.mp3");
-                    using (var httpClient = new HttpClient())
-                    {
-                        var bytes = await httpClient.GetByteArrayAsync(uri);
-                        await File.WriteAllBytesAsync(newTempCacheFile, bytes);
-                    }
+                    newTempCacheFile = await DownloadStreamToTempFileAsync(uri);
 
                     media = new Media(_libVLC, newTempCacheFile, FromType.FromPath);
                     source = "Url";
-                    title ??= Path.GetFileName(uri.LocalPath);
+                    title ??= Path.GetFileNameWithoutExtension(uri.LocalPath);
                 }
                 else if (File.Exists(pathOrUrl))
                 {
@@ -270,6 +287,7 @@ namespace schoolmusic_backend.Services
 
                 lock (_lock)
                 {
+                    Interlocked.Increment(ref _playbackGeneration);
                     _mediaPlayer.Stop();
                     CleanupTempCacheFileLocked();
                     _activeTempCacheFile = newTempCacheFile;
@@ -339,6 +357,7 @@ namespace schoolmusic_backend.Services
         {
             lock (_lock)
             {
+                Interlocked.Increment(ref _playbackGeneration);
                 _mediaPlayer.Stop();
                 CleanupTempCacheFileLocked();
                 _currentSource = "None";
@@ -348,6 +367,59 @@ namespace schoolmusic_backend.Services
 
             await BroadcastPlaybackStatusAsync();
             return ServiceResult<PlayerStatusDto>.Ok(GetStatus(), "Zatrzymano odtwarzanie.");
+        }
+
+        public static bool IsMp4Media(string? pathOrUrl)
+        {
+            if (string.IsNullOrWhiteSpace(pathOrUrl))
+            {
+                return false;
+            }
+
+            if (Uri.TryCreate(pathOrUrl.Trim(), UriKind.Absolute, out var uri) &&
+                (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+            {
+                return string.Equals(Path.GetExtension(uri.AbsolutePath), ".mp4", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return string.Equals(Path.GetExtension(pathOrUrl.Trim()), ".mp4", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string ResolveTempDownloadExtension(Uri uri, string? contentType)
+        {
+            var ext = Path.GetExtension(uri.AbsolutePath);
+            if (!string.IsNullOrWhiteSpace(ext) && SupportedMediaExtensions.Contains(ext))
+            {
+                return ext.ToLowerInvariant();
+            }
+
+            return contentType?.ToLowerInvariant() switch
+            {
+                "video/mp4" => ".mp4",
+                "audio/mp4" or "audio/x-m4a" => ".m4a",
+                "audio/wav" or "audio/x-wav" or "audio/wave" => ".wav",
+                "audio/ogg" or "application/ogg" => ".ogg",
+                "audio/flac" or "audio/x-flac" => ".flac",
+                "video/webm" or "audio/webm" => ".webm",
+                _ => ".mp3"
+            };
+        }
+
+        private static async Task<string> DownloadStreamToTempFileAsync(Uri uri)
+        {
+            using var response = await SharedHttpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
+            response.EnsureSuccessStatusCode();
+
+            var ext = ResolveTempDownloadExtension(uri, response.Content.Headers.ContentType?.MediaType);
+            var tempFile = Path.Combine(Path.GetTempPath(), $"schoolmusic_stream_{Guid.NewGuid():N}{ext}");
+
+            await using (var remoteStream = await response.Content.ReadAsStreamAsync())
+            await using (var fileStream = File.Create(tempFile))
+            {
+                await remoteStream.CopyToAsync(fileStream);
+            }
+
+            return tempFile;
         }
 
         // websockety - SignalR

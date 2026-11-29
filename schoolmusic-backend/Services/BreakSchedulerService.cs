@@ -14,14 +14,26 @@ public interface IBreakSchedulerService
     Task ProcessTickAsync(CancellationToken stoppingToken = default);
     void NotifyScheduleChanged();
     void NotifyPlaybackConfigurationChanged();
+    void BeginPendingManualPlayback();
+    void CancelPendingManualPlayback();
+    Task CommitManualPlaybackAsync(bool resumeBreakAfterPlayback = false, CancellationToken cancellationToken = default);
+    Task HandlePlaybackStoppedAsync(CancellationToken cancellationToken = default);
 }
 
 public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerService
 {
+    private sealed record LibVlcQueueTrack(
+        int QueueItemId,
+        int SongId,
+        string SongUrl,
+        string Title,
+        string Artist);
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IHubContext<QueueHub> _hubContext;
     private readonly ILogger<BreakSchedulerService> _logger;
     private readonly IAudioPlayerService? _audioPlayer;
+    private readonly IPresentationModeService? _presentationMode;
     private readonly TimeProvider _timeProvider;
     private readonly Channel<bool> _wakeUpSignal = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
     {
@@ -36,11 +48,19 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
     private int? _activeBreakId;
     private ScheduledBreakPlan? _currentPlan;
     private List<SpotifyQueueTrack> _spotifyTracks = [];
+    private List<LibVlcQueueTrack> _libVlcTracks = [];
+    private bool _isPresentationBreakActive;
+    private int _currentLibVlcIndex = -1;
+    private int? _currentLibVlcQueueItemId;
     private int _lastPlayingTrackIndex = -1;
     private bool _queueSubmitted;
     private bool _pausePending;
     private bool _localPlaybackActive;
     private bool _resumePending;
+    private bool _manualPlaybackOverride;
+    private bool _resumeBreakAfterManualPlayback;
+    private bool _breakPlaybackHaltedByInterruption;
+    private bool _pendingManualStart;
     private int? _activeSpecialEventId;
     private bool _startupReconciled;
     private bool _spotifyRetryBlocked;
@@ -66,11 +86,19 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
         IAudioPlayerService audioPlayer,
         IHubContext<QueueHub> hubContext,
         ILogger<BreakSchedulerService> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IPresentationModeService? presentationMode = null)
         : this(scopeFactory, hubContext, logger, timeProvider)
     {
         _audioPlayer = audioPlayer;
+        _presentationMode = presentationMode;
+        if (_audioPlayer != null)
+        {
+            _audioPlayer.MediaEnded += OnLocalMediaEnded;
+        }
     }
+
+    private void OnLocalMediaEnded() => NotifyScheduleChanged();
 
     public ScheduledBreakPlan? GetCurrentPlan()
     {
@@ -103,10 +131,114 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
         _logger.LogInformation("Spotify playback configuration changed; automatic playback attempts are enabled again.");
     }
 
+    public void BeginPendingManualPlayback()
+    {
+        lock (_planLock)
+        {
+            _pendingManualStart = true;
+        }
+    }
+
+    public void CancelPendingManualPlayback()
+    {
+        lock (_planLock)
+        {
+            _pendingManualStart = false;
+        }
+    }
+
+    public async Task CommitManualPlaybackAsync(bool resumeBreakAfterPlayback = false, CancellationToken cancellationToken = default)
+    {
+        int? interruptedItemId;
+        int? activeBreakId;
+        lock (_planLock)
+        {
+            _pendingManualStart = false;
+            _manualPlaybackOverride = true;
+            _resumeBreakAfterManualPlayback = resumeBreakAfterPlayback;
+            _breakPlaybackHaltedByInterruption = !resumeBreakAfterPlayback && _activeBreakId.HasValue;
+            interruptedItemId = _currentLibVlcQueueItemId;
+            _currentLibVlcQueueItemId = null;
+            activeBreakId = _activeBreakId;
+        }
+
+        if (interruptedItemId.HasValue)
+        {
+            await MarkQueueItemFinishedAndClearStateAsync(
+                interruptedItemId.Value,
+                QueueItemStatuses.Skipped,
+                activeBreakId,
+                cancellationToken);
+        }
+
+        NotifyScheduleChanged();
+    }
+
+    public async Task HandlePlaybackStoppedAsync(CancellationToken cancellationToken = default)
+    {
+        int? interruptedItemId;
+        int? activeBreakId;
+        lock (_planLock)
+        {
+            _pendingManualStart = false;
+            _manualPlaybackOverride = false;
+            _resumeBreakAfterManualPlayback = false;
+            _localPlaybackActive = false;
+            _breakPlaybackHaltedByInterruption = _activeBreakId.HasValue && _isPresentationBreakActive;
+            interruptedItemId = _currentLibVlcQueueItemId;
+            _currentLibVlcQueueItemId = null;
+            activeBreakId = _activeBreakId;
+        }
+
+        if (interruptedItemId.HasValue)
+        {
+            await MarkQueueItemFinishedAndClearStateAsync(
+                interruptedItemId.Value,
+                QueueItemStatuses.Skipped,
+                activeBreakId,
+                cancellationToken);
+        }
+
+        NotifyScheduleChanged();
+    }
+
     public async Task<bool> SkipCurrentTrackAsync()
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<schoolmusicContext>();
+
+        int? libVlcQueueItemId;
+        bool isPresentationBreak;
+        lock (_planLock)
+        {
+            isPresentationBreak = _isPresentationBreakActive;
+            libVlcQueueItemId = _currentLibVlcQueueItemId;
+        }
+
+        if (isPresentationBreak && libVlcQueueItemId.HasValue)
+        {
+            var libVlcItem = await db.QueueItems.FindAsync(libVlcQueueItemId.Value);
+            if (libVlcItem == null || !QueueItemStatuses.TryTransition(libVlcItem, QueueItemStatuses.Skipped))
+                return false;
+
+            await ClearPlaybackStateAsync(db, CancellationToken.None);
+            await db.SaveChangesAsync();
+
+            lock (_planLock)
+            {
+                _currentLibVlcQueueItemId = null;
+            }
+
+            if (_audioPlayer != null)
+            {
+                await _audioPlayer.StopAsync();
+            }
+
+            await scope.ServiceProvider.GetRequiredService<IQueueService>().BroadcastQueueAsync(libVlcItem.BreakId);
+            NotifyScheduleChanged();
+            return true;
+        }
+
         var spotify = scope.ServiceProvider.GetRequiredService<ISpotifyConnectPlaybackService>();
         ScheduledTrackDto? current;
         lock (_planLock)
@@ -199,6 +331,7 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
             .FirstOrDefaultAsync(cancellationToken);
         if (pendingEvent != null)
         {
+            BeginPendingManualPlayback();
             pendingEvent.EventStatus = "playing";
             await db.SaveChangesAsync(cancellationToken);
             var player = _audioPlayer ?? scope.ServiceProvider.GetRequiredService<IAudioPlayerService>();
@@ -208,32 +341,68 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
                 "School announcement");
             if (result.Success)
             {
+                await CommitManualPlaybackAsync(resumeBreakAfterPlayback: true, cancellationToken);
                 _activeSpecialEventId = pendingEvent.Id;
                 _logger.LogInformation("Rozpoczęto wydarzenie specjalne {EventId}.", pendingEvent.Id);
             }
             else
             {
+                CancelPendingManualPlayback();
                 pendingEvent.EventStatus = "pending";
                 await db.SaveChangesAsync(cancellationToken);
             }
         }
 
         var localPlayer = _audioPlayer ?? scope.ServiceProvider.GetService<IAudioPlayerService>();
-        if (localPlayer?.GetStatus()?.Source is not null and not "None")
+        var localStatus = localPlayer?.GetStatus();
+        bool localHasMedia = localStatus?.Source is not null and not "None";
+        bool presentationEnabled = _presentationMode?.IsEnabled ?? false;
+        bool isScheduledLibVlcActive;
+        lock (_planLock)
         {
-            if (!_localPlaybackActive || _pausePending)
+            isScheduledLibVlcActive = _isPresentationBreakActive && _currentLibVlcQueueItemId.HasValue && !_manualPlaybackOverride;
+        }
+
+        if (localHasMedia && !isScheduledLibVlcActive)
+        {
+            if (!presentationEnabled && (!_localPlaybackActive || _pausePending))
                 await PauseSpotifyForLocalPlaybackAsync(scope.ServiceProvider, cancellationToken);
             _localPlaybackActive = true;
+            if (localStatus != null)
+                await BroadcastPlayerStatusAsync(localStatus, cancellationToken);
             await BroadcastSchoolStatusIfChangedAsync(scope, cancellationToken);
             _nextDelay = TimeSpan.FromSeconds(5);
             return;
         }
 
-        var localPlaybackJustEnded = _localPlaybackActive;
+        bool manualOverrideActive;
+        lock (_planLock)
+        {
+            manualOverrideActive = _manualPlaybackOverride;
+        }
+
+        var localPlaybackJustEnded = (_localPlaybackActive || manualOverrideActive) && !isScheduledLibVlcActive;
         if (localPlaybackJustEnded)
         {
             _localPlaybackActive = false;
             _pausePending = false;
+            bool shouldResumeSpotify = !presentationEnabled;
+            lock (_planLock)
+            {
+                var manualWasActive = _manualPlaybackOverride;
+                var resumeAfterManual = _resumeBreakAfterManualPlayback;
+                _manualPlaybackOverride = false;
+                _resumeBreakAfterManualPlayback = false;
+                if (manualWasActive && !resumeAfterManual && _activeBreakId.HasValue)
+                {
+                    _breakPlaybackHaltedByInterruption = true;
+                }
+                if (_isPresentationBreakActive)
+                {
+                    shouldResumeSpotify = false;
+                }
+            }
+
             if (_activeSpecialEventId is int eventId)
             {
                 var completedEvent = await db.SpecialEvents.FindAsync([eventId], cancellationToken);
@@ -246,7 +415,12 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
                 _activeSpecialEventId = null;
             }
 
-            var spotifyService = scope.ServiceProvider.GetService<ISpotifyConnectPlaybackService>();
+            if (localStatus != null)
+                await BroadcastPlayerStatusAsync(localStatus, cancellationToken);
+
+            var spotifyService = shouldResumeSpotify
+                ? scope.ServiceProvider.GetService<ISpotifyConnectPlaybackService>()
+                : null;
             if (spotifyService != null && CanAttemptSpotify())
             {
                 try
@@ -321,7 +495,7 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
             return;
         }
 
-        var musicEnabled = await DetermineMusicEnabledAsync(db, today, weekday, activeBreak, cancellationToken);
+        var musicEnabled = await DetermineMusicEnabledAsync(db, today, weekday, activeBreak, presentationEnabled, cancellationToken);
         if (!musicEnabled)
         {
             if (_activeBreakId.HasValue)
@@ -347,7 +521,7 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
             {
                 var defaults = await db.DefaultSongs
                     .Include(item => item.Song).ThenInclude(song => song.Artist)
-                    .Where(item => item.Song.IsActive)
+                    .Where(item => item.Song.IsActive && (!presentationEnabled || !string.IsNullOrWhiteSpace(item.Song.SongUrl)))
                     .OrderBy(item => item.Id)
                     .ToListAsync(cancellationToken);
                 var existingSongIds = await db.QueueItems
@@ -379,50 +553,116 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
                     .Include(item => item.Votes)
                     .ToListAsync(cancellationToken);
             }
+
             var plan = breakService.CalculateBreak(activeBreak.Id, remainingSeconds, approvedQueue);
             var queueById = approvedQueue.ToDictionary(item => item.Id);
-            var tracks = new List<SpotifyQueueTrack>();
-            foreach (var scheduled in plan.Tracks)
+
+            if (presentationEnabled)
             {
-                if (!queueById.TryGetValue(scheduled.QueueItemId, out var item) ||
-                    !IsSpotifyTrackId(item.Song.SpotifyId))
+                var vlcTracks = new List<LibVlcQueueTrack>();
+                bool skippedAny = false;
+                var candidateItems = plan.Tracks.Count > 0
+                    ? plan.Tracks.Select(scheduled => queueById.TryGetValue(scheduled.QueueItemId, out var q) ? q : null).Where(q => q != null).Cast<QueueItem>().ToList()
+                    : approvedQueue.OrderByDescending(q => q.Votes.Count).ThenBy(q => q.OrderIndex).ToList();
+
+                foreach (var item in candidateItems)
                 {
-                    if (queueById.TryGetValue(scheduled.QueueItemId, out item))
-                        QueueItemStatuses.TryTransition(item, QueueItemStatuses.Skipped);
-                    continue;
+                    if (string.IsNullOrWhiteSpace(item.Song.SongUrl))
+                    {
+                        if (QueueItemStatuses.TryTransition(item, QueueItemStatuses.Skipped))
+                            skippedAny = true;
+                        continue;
+                    }
+
+                    vlcTracks.Add(new LibVlcQueueTrack(
+                        item.Id,
+                        item.SongId,
+                        item.Song.SongUrl.Trim(),
+                        item.Song.Title,
+                        item.Song.Artist?.Name ?? "Szkolny radiowęzeł"));
                 }
 
-                tracks.Add(new SpotifyQueueTrack(
-                    item.Id,
-                    item.Song.SpotifyId!,
-                    item.Song.Title,
-                    item.Song.Artist?.Name ?? ""));
-            }
-            if (tracks.Count != plan.Tracks.Count)
-                await db.SaveChangesAsync(cancellationToken);
+                if (skippedAny)
+                    await db.SaveChangesAsync(cancellationToken);
 
-            lock (_planLock)
-            {
-                _activeBreakId = activeBreak.Id;
-                _currentPlan = plan;
-                _spotifyTracks = tracks;
-                _lastPlayingTrackIndex = -1;
-                _queueSubmitted = false;
+                lock (_planLock)
+                {
+                    _activeBreakId = activeBreak.Id;
+                    _currentPlan = plan;
+                    _isPresentationBreakActive = true;
+                    _libVlcTracks = vlcTracks;
+                    _spotifyTracks = [];
+                    _currentLibVlcIndex = -1;
+                    _currentLibVlcQueueItemId = null;
+                    _breakPlaybackHaltedByInterruption = false;
+                    _lastPlayingTrackIndex = -1;
+                    _queueSubmitted = false;
+                }
+
+                _logger.LogInformation(
+                    "Rozpoczęto obsługę przerwy {BreakId} w trybie prezentacji (LibVLC); plan zawiera {TrackCount} utworów.",
+                    activeBreak.Id,
+                    vlcTracks.Count);
+                await queueService.BroadcastQueueAsync(activeBreak.Id);
             }
-            _logger.LogInformation(
-                "Rozpoczęto obsługę przerwy {BreakId}; plan zawiera {TrackCount} utworów.",
-                activeBreak.Id,
-                tracks.Count);
-            var recoverySpotify = scope.ServiceProvider.GetService<ISpotifyConnectPlaybackService>();
-            if (recoverySpotify != null)
-                await TryRecoverActivePlaybackAsync(db, queueService, recoverySpotify, cancellationToken);
-            await queueService.BroadcastQueueAsync(activeBreak.Id);
-            if (tracks.Count == 0)
+            else
             {
-                var status = await BroadcastSchoolStatusIfChangedAsync(scope, cancellationToken);
-                _nextDelay = await CalculateNextDelayAsync(db, status, now, cancellationToken);
-                return;
+                var tracks = new List<SpotifyQueueTrack>();
+                foreach (var scheduled in plan.Tracks)
+                {
+                    if (!queueById.TryGetValue(scheduled.QueueItemId, out var item) ||
+                        !IsSpotifyTrackId(item.Song.SpotifyId))
+                    {
+                        if (queueById.TryGetValue(scheduled.QueueItemId, out item))
+                            QueueItemStatuses.TryTransition(item, QueueItemStatuses.Skipped);
+                        continue;
+                    }
+
+                    tracks.Add(new SpotifyQueueTrack(
+                        item.Id,
+                        item.Song.SpotifyId!,
+                        item.Song.Title,
+                        item.Song.Artist?.Name ?? ""));
+                }
+                if (tracks.Count != plan.Tracks.Count)
+                    await db.SaveChangesAsync(cancellationToken);
+
+                lock (_planLock)
+                {
+                    _activeBreakId = activeBreak.Id;
+                    _currentPlan = plan;
+                    _isPresentationBreakActive = false;
+                    _libVlcTracks = [];
+                    _spotifyTracks = tracks;
+                    _currentLibVlcIndex = -1;
+                    _currentLibVlcQueueItemId = null;
+                    _breakPlaybackHaltedByInterruption = false;
+                    _lastPlayingTrackIndex = -1;
+                    _queueSubmitted = false;
+                }
+                _logger.LogInformation(
+                    "Rozpoczęto obsługę przerwy {BreakId}; plan zawiera {TrackCount} utworów.",
+                    activeBreak.Id,
+                    tracks.Count);
+                var recoverySpotify = scope.ServiceProvider.GetService<ISpotifyConnectPlaybackService>();
+                if (recoverySpotify != null)
+                    await TryRecoverActivePlaybackAsync(db, queueService, recoverySpotify, cancellationToken);
+                await queueService.BroadcastQueueAsync(activeBreak.Id);
+                if (tracks.Count == 0)
+                {
+                    var status = await BroadcastSchoolStatusIfChangedAsync(scope, cancellationToken);
+                    _nextDelay = await CalculateNextDelayAsync(db, status, now, cancellationToken);
+                    return;
+                }
             }
+        }
+
+        if (_isPresentationBreakActive)
+        {
+            await ProcessLibVlcBreakPlaybackAsync(db, queueService, localPlayer, cancellationToken);
+            var status = await BroadcastSchoolStatusIfChangedAsync(scope, cancellationToken);
+            _nextDelay = await CalculateNextDelayAsync(db, status, now, cancellationToken);
+            return;
         }
 
         if (_spotifyTracks.Count == 0)
@@ -530,8 +770,10 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
         if (_lastPlayerStatus == status)
             return;
 
-        await _hubContext.Clients.All.SendAsync("PlaybackStatusChanged", status, cancellationToken);
-        await _hubContext.Clients.Group(QueueHub.KioskGroup).SendAsync("NowPlayingChanged", status, cancellationToken);
+        if (_hubContext.Clients?.All is { } allClients)
+            await allClients.SendAsync("PlaybackStatusChanged", status, cancellationToken);
+        if (_hubContext.Clients?.Group(QueueHub.KioskGroup) is { } kioskGroup)
+            await kioskGroup.SendAsync("NowPlayingChanged", status, cancellationToken);
         _lastPlayerStatus = status;
     }
 
@@ -626,6 +868,159 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
         }
     }
 
+    private async Task ProcessLibVlcBreakPlaybackAsync(
+        schoolmusicContext db,
+        IQueueService queueService,
+        IAudioPlayerService? localPlayer,
+        CancellationToken cancellationToken)
+    {
+        bool blocked;
+        int? currentQueueItemId;
+        int nextSearchStart;
+        List<LibVlcQueueTrack> tracks;
+        int? activeBreakId;
+
+        lock (_planLock)
+        {
+            blocked = _pendingManualStart || _manualPlaybackOverride || _breakPlaybackHaltedByInterruption;
+            currentQueueItemId = _currentLibVlcQueueItemId;
+            nextSearchStart = _currentLibVlcIndex + 1;
+            tracks = _libVlcTracks;
+            activeBreakId = _activeBreakId;
+        }
+
+        if (blocked || localPlayer == null || tracks.Count == 0)
+            return;
+
+        var playerStatus = localPlayer.GetStatus();
+        if (currentQueueItemId.HasValue)
+        {
+            if (playerStatus.Source != "None")
+            {
+                var playback = await db.PlaybackStates.FirstOrDefaultAsync(state => state.Id == 1, cancellationToken);
+                if (playback != null && playback.IsPaused != playerStatus.IsPaused)
+                {
+                    playback.IsPaused = playerStatus.IsPaused;
+                    playback.UpdatedAt = _timeProvider.GetUtcNow().UtcDateTime;
+                    await db.SaveChangesAsync(cancellationToken);
+                }
+                await BroadcastPlayerStatusAsync(playerStatus, cancellationToken);
+                return;
+            }
+
+            var finishedItem = await db.QueueItems.FindAsync([currentQueueItemId.Value], cancellationToken);
+            if (finishedItem != null && QueueItemStatuses.TryTransition(finishedItem, QueueItemStatuses.Played))
+            {
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            await ClearPlaybackStateAsync(db, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+
+            lock (_planLock)
+            {
+                _currentLibVlcQueueItemId = null;
+            }
+            if (activeBreakId.HasValue)
+                await queueService.BroadcastQueueAsync(activeBreakId.Value);
+        }
+
+        for (var index = nextSearchStart; index < tracks.Count; index++)
+        {
+            lock (_planLock)
+            {
+                if (_pendingManualStart || _manualPlaybackOverride || _breakPlaybackHaltedByInterruption)
+                    return;
+                _currentLibVlcIndex = index;
+            }
+
+            var candidate = tracks[index];
+            var dbItem = await db.QueueItems.FindAsync([candidate.QueueItemId], cancellationToken);
+            if (dbItem == null || dbItem.Status != QueueItemStatuses.Queued)
+                continue;
+
+            var playResult = await localPlayer.PlayFileOrUrlAsync(candidate.SongUrl, candidate.Title, candidate.Artist);
+            if (playResult is not { Success: true })
+            {
+                _logger.LogWarning(
+                    "Nie udało się odtworzyć utworu {Title} ({SongUrl}) przez LibVLC: {Reason}",
+                    candidate.Title,
+                    candidate.SongUrl,
+                    playResult?.Message ?? "Nieznany błąd odtwarzacza");
+                QueueItemStatuses.TryTransition(dbItem, QueueItemStatuses.Skipped);
+                await db.SaveChangesAsync(cancellationToken);
+                if (activeBreakId.HasValue)
+                    await queueService.BroadcastQueueAsync(activeBreakId.Value);
+                continue;
+            }
+
+            QueueItemStatuses.TryTransition(dbItem, QueueItemStatuses.Playing);
+            var playback = await db.PlaybackStates.FirstOrDefaultAsync(state => state.Id == 1, cancellationToken);
+            if (playback == null)
+            {
+                playback = new PlaybackState { Id = 1 };
+                db.PlaybackStates.Add(playback);
+            }
+            var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
+            playback.CurrentQueueItemId = dbItem.Id;
+            playback.StartedAt = utcNow;
+            playback.IsPaused = false;
+            playback.UpdatedAt = utcNow;
+            await db.SaveChangesAsync(cancellationToken);
+
+            lock (_planLock)
+            {
+                _currentLibVlcQueueItemId = dbItem.Id;
+            }
+
+            if (activeBreakId.HasValue)
+                await queueService.BroadcastQueueAsync(activeBreakId.Value);
+            await BroadcastPlayerStatusAsync(localPlayer.GetStatus(), cancellationToken);
+            _logger.LogInformation(
+                "Rozpoczęto odtwarzanie utworu {Title} przez LibVLC (kolejka {QueueItemId}).",
+                candidate.Title,
+                dbItem.Id);
+            return;
+        }
+
+        await BroadcastPlayerStatusAsync(playerStatus, cancellationToken);
+    }
+
+    private async Task MarkQueueItemFinishedAndClearStateAsync(
+        int queueItemId,
+        string targetStatus,
+        int? breakId,
+        CancellationToken cancellationToken)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<schoolmusicContext>();
+        var queueService = scope.ServiceProvider.GetRequiredService<IQueueService>();
+
+        var item = await db.QueueItems.FindAsync([queueItemId], cancellationToken);
+        if (item != null && QueueItemStatuses.TryTransition(item, targetStatus))
+        {
+            await ClearPlaybackStateAsync(db, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+            await queueService.BroadcastQueueAsync(breakId ?? item.BreakId);
+        }
+        else
+        {
+            await ClearPlaybackStateAsync(db, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    private async Task ClearPlaybackStateAsync(schoolmusicContext db, CancellationToken cancellationToken)
+    {
+        var playback = await db.PlaybackStates.FirstOrDefaultAsync(state => state.Id == 1, cancellationToken);
+        if (playback != null)
+        {
+            playback.CurrentQueueItemId = null;
+            playback.StartedAt = null;
+            playback.IsPaused = false;
+            playback.UpdatedAt = _timeProvider.GetUtcNow().UtcDateTime;
+        }
+    }
+
     private async Task CleanupBreakAsync(
         schoolmusicContext db,
         IQueueService queueService,
@@ -633,23 +1028,41 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
         int breakId,
         CancellationToken cancellationToken)
     {
-        var pauseSucceeded = false;
-        try
+        bool wasPresentationBreak;
+        bool shouldStopLocalBreakAudio;
+        lock (_planLock)
         {
-            await spotify.PauseAsync(cancellationToken);
-            _pausePending = false;
-            pauseSucceeded = true;
-            ResetSpotifyFailures();
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is SpotifyPlaybackException or HttpRequestException or InvalidOperationException or TaskCanceledException)
-        {
-            _pausePending = true;
-            RegisterSpotifyFailure(ex);
-            _logger.LogWarning(ex, "Could not pause Spotify at break end; pause will be retried.");
+            wasPresentationBreak = _isPresentationBreakActive;
+            shouldStopLocalBreakAudio = wasPresentationBreak && !_manualPlaybackOverride && _currentLibVlcQueueItemId.HasValue;
         }
 
-        if (pauseSucceeded && _lastPlayerStatus is { Source: "SpotifyConnect" } previous)
-            await BroadcastPlayerStatusAsync(previous with { IsPlaying = false, IsPaused = true }, cancellationToken);
+        if (wasPresentationBreak)
+        {
+            if (shouldStopLocalBreakAudio && _audioPlayer != null && _audioPlayer.GetStatus().Source != "None")
+            {
+                await _audioPlayer.StopAsync();
+            }
+        }
+        else
+        {
+            var pauseSucceeded = false;
+            try
+            {
+                await spotify.PauseAsync(cancellationToken);
+                _pausePending = false;
+                pauseSucceeded = true;
+                ResetSpotifyFailures();
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is SpotifyPlaybackException or HttpRequestException or InvalidOperationException or TaskCanceledException)
+            {
+                _pausePending = true;
+                RegisterSpotifyFailure(ex);
+                _logger.LogWarning(ex, "Could not pause Spotify at break end; pause will be retried.");
+            }
+
+            if (pauseSucceeded && _lastPlayerStatus is { Source: "SpotifyConnect" } previous)
+                await BroadcastPlayerStatusAsync(previous with { IsPlaying = false, IsPaused = true }, cancellationToken);
+        }
 
         try
         {
@@ -660,21 +1073,19 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
             _logger.LogError(ex, "Could not archive break {BreakId}.", breakId);
         }
 
-        var playback = await db.PlaybackStates.FirstOrDefaultAsync(state => state.Id == 1, cancellationToken);
-        if (playback != null)
-        {
-            playback.CurrentQueueItemId = null;
-            playback.StartedAt = null;
-            playback.IsPaused = false;
-            playback.UpdatedAt = _timeProvider.GetUtcNow().UtcDateTime;
-            await db.SaveChangesAsync(cancellationToken);
-        }
+        await ClearPlaybackStateAsync(db, cancellationToken);
+        await db.SaveChangesAsync(cancellationToken);
 
         lock (_planLock)
         {
             _activeBreakId = null;
             _currentPlan = null;
+            _isPresentationBreakActive = false;
+            _libVlcTracks = [];
             _spotifyTracks = [];
+            _currentLibVlcIndex = -1;
+            _currentLibVlcQueueItemId = null;
+            _breakPlaybackHaltedByInterruption = false;
             _lastPlayingTrackIndex = -1;
             _queueSubmitted = false;
         }
@@ -878,6 +1289,10 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
 
     public override void Dispose()
     {
+        if (_audioPlayer != null)
+        {
+            _audioPlayer.MediaEnded -= OnLocalMediaEnded;
+        }
         base.Dispose();
         _wakeUpSignal.Writer.TryComplete();
     }
@@ -898,12 +1313,16 @@ public sealed class BreakSchedulerService : BackgroundService, IBreakSchedulerSe
         DateOnly today,
         sbyte weekday,
         Break breakEntity,
+        bool presentationEnabled,
         CancellationToken cancellationToken)
     {
         var exceptionBreak = await db.ExceptionBreaks.FirstOrDefaultAsync(item =>
             item.BreakDate == today && item.BreakNumber == breakEntity.BreakNumber, cancellationToken);
         if (exceptionBreak != null)
             return exceptionBreak.MusicEnabled;
+
+        if (presentationEnabled)
+            return breakEntity.MusicEnabled;
 
         var weeklyBreak = await db.WeeklyBreakSettings.FirstOrDefaultAsync(item =>
             item.Weekday == weekday && item.BreakNumber == breakEntity.BreakNumber, cancellationToken);

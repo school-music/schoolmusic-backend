@@ -75,12 +75,18 @@ public sealed class SystemStatusService : ISystemStatusService
     private readonly schoolmusicContext _context;
     private readonly TimeProvider _timeProvider;
     private readonly IMemoryCache? _cache;
+    private readonly IPresentationModeService? _presentationMode;
 
-    public SystemStatusService(schoolmusicContext context, TimeProvider timeProvider, IMemoryCache? cache = null)
+    public SystemStatusService(
+        schoolmusicContext context,
+        TimeProvider timeProvider,
+        IMemoryCache? cache = null,
+        IPresentationModeService? presentationMode = null)
     {
         _context = context;
         _timeProvider = timeProvider;
         _cache = cache;
+        _presentationMode = presentationMode;
     }
 
     public void InvalidateScheduleCache()
@@ -272,6 +278,11 @@ public sealed class SystemStatusService : ISystemStatusService
         if (exceptionBreak != null)
         {
             return (exceptionBreak.MusicEnabled, exceptionBreak.MusicEnabled ? null : exceptionBreak.Description ?? "Wyjątek kalendarzowy");
+        }
+
+        if (_presentationMode?.IsEnabled == true)
+        {
+            return (breakEntity.MusicEnabled, breakEntity.MusicEnabled ? null : "Muzyka wyłączona w konfiguracji przerwy");
         }
 
         var weeklyBreak = await _context.WeeklyBreakSettings

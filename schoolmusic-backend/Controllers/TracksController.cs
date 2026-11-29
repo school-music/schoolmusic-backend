@@ -97,6 +97,7 @@ public class TracksController : ControllerBase
     private readonly ISongSourceService _songSourceService;
     private readonly TimeProvider _timeProvider;
     private readonly IVotingTargetService _votingTargetService;
+    private readonly IPresentationModeService? _presentationMode;
 
     public TracksController(
         schoolmusicContext context,
@@ -104,14 +105,16 @@ public class TracksController : ControllerBase
         IAudioPlayerService audioPlayerService,
         ISongSourceService songSourceService,
         TimeProvider? timeProvider = null,
-        IVotingTargetService? votingTargetService = null)
+        IVotingTargetService? votingTargetService = null,
+        IPresentationModeService? presentationMode = null)
     {
         _context = context;
         _breakService = breakService;
         _audioPlayerService = audioPlayerService;
         _songSourceService = songSourceService;
         _timeProvider = timeProvider ?? TimeProvider.System;
-        _votingTargetService = votingTargetService ?? new VotingTargetService(context, timeProvider: _timeProvider);
+        _presentationMode = presentationMode;
+        _votingTargetService = votingTargetService ?? new VotingTargetService(context, timeProvider: _timeProvider, presentationMode: _presentationMode);
     }
 
     /// <summary>
@@ -134,6 +137,13 @@ public class TracksController : ControllerBase
         if (string.IsNullOrWhiteSpace(searchQuery))
         {
             return this.Create(StatusCodes.Status400BadRequest, "Parametr q jest wymagany.");
+        }
+
+        if (_presentationMode?.IsDatabaseOnlyTracksEnabled == true)
+        {
+            return this.Create(
+                StatusCodes.Status503ServiceUnavailable,
+                "W trybie prezentacji wyszukiwanie zewnętrzne (Spotify) jest wyłączone. Dostępne są wyłącznie utwory z bazy danych.");
         }
 
         if (!_songSourceService.IsConfigured)
@@ -180,6 +190,11 @@ public class TracksController : ControllerBase
             .AsNoTracking()
             .Include(s => s.Artist)
             .Where(s => s.IsActive);
+
+        if (_presentationMode?.IsDatabaseOnlyTracksEnabled == true)
+        {
+            query = query.Where(s => !string.IsNullOrWhiteSpace(s.SongUrl));
+        }
 
         if (!string.IsNullOrWhiteSpace(search))
         {

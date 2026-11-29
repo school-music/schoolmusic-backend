@@ -52,6 +52,8 @@ builder.Services.AddOptions<SmtpOptions>()
     .Bind(builder.Configuration.GetSection(SmtpOptions.SectionName));
 builder.Services.AddOptions<AudioOptions>()
     .Bind(builder.Configuration.GetSection(AudioOptions.SectionName));
+builder.Services.AddOptions<PresentationOptions>()
+    .Bind(builder.Configuration.GetSection(PresentationOptions.SectionName));
 
 builder.Services.AddProblemDetails(options =>
 {
@@ -405,6 +407,7 @@ builder.Services.AddScoped<IQueueService, QueueService>();
 builder.Services.AddSingleton<IQueueMutationLock, QueueMutationLock>();
 builder.Services.AddScoped<IRankingsService, RankingsService>();
 builder.Services.AddSingleton<IAudioPlayerService, AudioPlayerService>();
+builder.Services.AddSingleton<IPresentationModeService, PresentationModeService>();
 builder.Services.AddSingleton<ISpotifyConnectPlaybackService, SpotifyConnectPlaybackService>();
 builder.Services.AddSingleton<BreakSchedulerService>();
 builder.Services.AddSingleton<IBreakSchedulerService>(sp => sp.GetRequiredService<BreakSchedulerService>());

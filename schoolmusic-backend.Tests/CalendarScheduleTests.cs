@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using schoolmusic_backend.Controllers;
 using schoolmusic_backend.Models;
 using Xunit;
@@ -348,5 +349,62 @@ public class CalendarScheduleTests
         Assert.Equal("Uroczysty apel - Dzwon Zwycięstwa", soundEvent.Title);
         Assert.Equal("pending", soundEvent.EventStatus);
         Assert.Equal("https://audio.schoolmusic.local/bell.mp3", soundEvent.FileUrl);
+    }
+
+    [Fact]
+    public async Task GetCalendarSchedule_WhenAllowVotingOutsideScheduleEnabled_TreatsWeekendAsActiveTestDay()
+    {
+        var db = CreateInMemoryContext(Guid.NewGuid().ToString());
+        SeedStandardTemplates(db);
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Voting:AllowVotingOutsideSchedule"] = "true"
+            })
+            .Build();
+        var controller = new WeeklyScheduleController(db, configuration: config);
+
+        var saturday = new DateOnly(2026, 11, 28);
+        var result = await controller.GetCalendarSchedule(saturday, saturday);
+
+        var okResult = Assert.IsType<OkObjectResult>(result);
+        var response = Assert.IsType<CalendarScheduleResponseDto>(okResult.Value);
+        var day = Assert.Single(response.Days);
+
+        Assert.True(day.IsSchoolDay);
+        Assert.True(day.IsMusicEnabled);
+        Assert.Equal("school_day", day.DayType);
+        Assert.All(day.Breaks, b => Assert.True(b.IsMusicEnabled));
+    }
+
+    [Fact]
+    public async Task GetCalendarSchedule_WhenWeekendHasExplicitBreaks_UsesExplicitTimesAndEnablesDay()
+    {
+        var (controller, db) = CreateController(Guid.NewGuid().ToString());
+        SeedStandardTemplates(db);
+
+        var saturday = new DateOnly(2026, 11, 28);
+        db.Breaks.Add(new Break
+        {
+            Id = 50,
+            BreakDate = saturday,
+            BreakNumber = 5,
+            StartAt = new DateTime(2026, 11, 28, 12, 0, 0),
+            EndsAt = new DateTime(2026, 11, 28, 12, 15, 0),
+            MusicEnabled = true
+        });
+        await db.SaveChangesAsync();
+
+        var result = await controller.GetCalendarSchedule(saturday, saturday);
+
+        var okResult = Assert.IsType<OkObjectResult>(result);
+        var response = Assert.IsType<CalendarScheduleResponseDto>(okResult.Value);
+        var day = Assert.Single(response.Days);
+
+        Assert.True(day.IsSchoolDay);
+        Assert.True(day.IsMusicEnabled);
+        var break5 = day.Breaks.First(b => b.BreakNumber == 5);
+        Assert.Equal("12:00:00", break5.StartsTime);
+        Assert.Equal("12:15:00", break5.EndsTime);
     }
 }

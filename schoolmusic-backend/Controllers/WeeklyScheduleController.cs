@@ -105,6 +105,8 @@ namespace schoolmusic_backend.Controllers
         private readonly IBreakSchedulerService? _scheduler;
         private readonly ISystemStatusService? _statusService;
         private readonly TimeProvider _timeProvider;
+        private readonly IConfiguration? _configuration;
+        private readonly IPresentationModeService? _presentationMode;
 
         private static readonly Dictionary<sbyte, string> DayNames = new()
         {
@@ -121,12 +123,16 @@ namespace schoolmusic_backend.Controllers
             schoolmusicContext context,
             IBreakSchedulerService? scheduler = null,
             ISystemStatusService? statusService = null,
-            TimeProvider? timeProvider = null)
+            TimeProvider? timeProvider = null,
+            IConfiguration? configuration = null,
+            IPresentationModeService? presentationMode = null)
         {
             _context = context;
             _scheduler = scheduler;
             _statusService = statusService;
             _timeProvider = timeProvider ?? TimeProvider.System;
+            _configuration = configuration;
+            _presentationMode = presentationMode;
         }
 
         private void NotifyScheduleUpdated()
@@ -342,6 +348,16 @@ namespace schoolmusic_backend.Controllers
                 .OrderBy(t => t.BreakNumber)
                 .ToListAsync();
 
+            var explicitBreaksByDate = (await _context.Breaks
+                .Where(b => b.BreakDate >= startDate && b.BreakDate <= endDate)
+                .OrderBy(b => b.BreakNumber)
+                .ToListAsync())
+                .GroupBy(b => b.BreakDate)
+                .ToDictionary(g => g.Key, g => g.ToList());
+
+            bool allowOutsideSchedule = (_configuration?.GetValue<bool>("Voting:AllowVotingOutsideSchedule") ?? false)
+                || (_presentationMode?.IsEnabled ?? false);
+
             var startDateTime = startDate.ToDateTime(TimeOnly.MinValue);
             var endDateTime = endDate.ToDateTime(TimeOnly.MaxValue);
             var specialEvents = await _context.SpecialEvents
@@ -361,6 +377,9 @@ namespace schoolmusic_backend.Controllers
                 string dayName = DayNames.GetValueOrDefault(weekday, $"Dzień {weekday}");
 
                 var excDay = exceptionDays.FirstOrDefault(e => e.StartDate <= curr && curr <= e.EndDate);
+                var dayExplicitBreaks = explicitBreaksByDate.GetValueOrDefault(curr);
+                bool hasExplicitBreaks = dayExplicitBreaks is { Count: > 0 };
+                bool treatWeekendAsActive = hasExplicitBreaks || allowOutsideSchedule;
 
                 string dayType;
                 string statusDescription;
@@ -394,7 +413,7 @@ namespace schoolmusic_backend.Controllers
                         schoolDaysCount++;
                     }
                 }
-                else if (weekday >= 6)
+                else if (weekday >= 6 && !treatWeekendAsActive)
                 {
                     dayType = "weekend";
                     statusDescription = "Weekend";
@@ -406,7 +425,17 @@ namespace schoolmusic_backend.Controllers
                     var weeklySchedule = weeklyDays.FirstOrDefault(ws => ws.Weekday == weekday);
                     bool weeklyMusic = weeklySchedule?.MusicEnabled ?? true;
 
-                    if (weeklyMusic)
+                    if (weekday >= 6 && hasExplicitBreaks)
+                    {
+                        dayType = "school_day";
+                        statusDescription = "Dzień z zaplanowanymi przerwami";
+                    }
+                    else if (weekday >= 6 && allowOutsideSchedule)
+                    {
+                        dayType = "school_day";
+                        statusDescription = "Dzień testowy (tryb poza harmonogramem)";
+                    }
+                    else if (weeklyMusic)
                     {
                         dayType = "school_day";
                         statusDescription = "Dzień nauki";
@@ -423,11 +452,9 @@ namespace schoolmusic_backend.Controllers
                 var breaksList = new List<CalendarBreakDto>();
                 bool dayHasAnyMusicPlaying = false;
 
-                foreach (var template in templates)
+                var breakSlots = BuildDayBreakSlots(curr, templates, dayExplicitBreaks);
+                foreach (var slot in breakSlots)
                 {
-                    var startAt = curr.ToDateTime(template.StartsTime);
-                    var endsAt = curr.ToDateTime(template.EndsTime);
-
                     bool isBreakMusicEnabled;
                     bool isOverridden;
                     string ruleSource;
@@ -440,7 +467,7 @@ namespace schoolmusic_backend.Controllers
                         ruleSource = "exception_day";
                         reason = excDay.Description ?? (excDay.DayType == "day_off" ? "Dzień wolny" : "Dzień bez muzyki");
                     }
-                    else if (weekday >= 6)
+                    else if (weekday >= 6 && !treatWeekendAsActive)
                     {
                         isBreakMusicEnabled = false;
                         isOverridden = false;
@@ -449,7 +476,7 @@ namespace schoolmusic_backend.Controllers
                     }
                     else
                     {
-                        var excBreak = exceptionBreaks.FirstOrDefault(eb => eb.BreakDate == curr && eb.BreakNumber == template.BreakNumber);
+                        var excBreak = exceptionBreaks.FirstOrDefault(eb => eb.BreakDate == curr && eb.BreakNumber == slot.BreakNumber);
                         if (excBreak != null)
                         {
                             hasExceptions = true;
@@ -460,7 +487,7 @@ namespace schoolmusic_backend.Controllers
                         }
                         else
                         {
-                            var weeklyBreak = weeklyBreaks.FirstOrDefault(wb => wb.Weekday == weekday && wb.BreakNumber == template.BreakNumber);
+                            var weeklyBreak = weeklyBreaks.FirstOrDefault(wb => wb.Weekday == weekday && wb.BreakNumber == slot.BreakNumber);
                             if (weeklyBreak != null)
                             {
                                 isBreakMusicEnabled = weeklyBreak.MusicEnabled;
@@ -473,14 +500,14 @@ namespace schoolmusic_backend.Controllers
                                 var weeklySchedule = weeklyDays.FirstOrDefault(ws => ws.Weekday == weekday);
                                 if (weeklySchedule != null)
                                 {
-                                    isBreakMusicEnabled = weeklySchedule.MusicEnabled;
+                                    isBreakMusicEnabled = weeklySchedule.MusicEnabled && slot.DefaultMusicEnabled;
                                     isOverridden = false;
                                     ruleSource = "weekly_day";
                                     reason = weeklySchedule.MusicEnabled ? null : "Wyciszona w harmonogramie tygodniowym dla tego dnia";
                                 }
                                 else
                                 {
-                                    isBreakMusicEnabled = true;
+                                    isBreakMusicEnabled = slot.DefaultMusicEnabled;
                                     isOverridden = false;
                                     ruleSource = "default";
                                     reason = null;
@@ -495,11 +522,11 @@ namespace schoolmusic_backend.Controllers
                     }
 
                     breaksList.Add(new CalendarBreakDto(
-                        BreakNumber: template.BreakNumber,
-                        StartsTime: template.StartsTime.ToString("HH:mm:ss"),
-                        EndsTime: template.EndsTime.ToString("HH:mm:ss"),
-                        StartAt: startAt,
-                        EndsAt: endsAt,
+                        BreakNumber: slot.BreakNumber,
+                        StartsTime: slot.StartsTime.ToString("HH:mm:ss"),
+                        EndsTime: slot.EndsTime.ToString("HH:mm:ss"),
+                        StartAt: slot.StartAt,
+                        EndsAt: slot.EndsAt,
                         IsMusicEnabled: isBreakMusicEnabled,
                         IsOverridden: isOverridden,
                         RuleSource: ruleSource,
@@ -554,6 +581,74 @@ namespace schoolmusic_backend.Controllers
             );
 
             return Ok(response);
+        }
+
+        private sealed record CalendarBreakSlot(
+            sbyte BreakNumber,
+            TimeOnly StartsTime,
+            TimeOnly EndsTime,
+            DateTime StartAt,
+            DateTime EndsAt,
+            bool DefaultMusicEnabled
+        );
+
+        private static List<CalendarBreakSlot> BuildDayBreakSlots(
+            DateOnly date,
+            IReadOnlyList<BreakTemplate> templates,
+            IReadOnlyList<Break>? explicitBreaks)
+        {
+            var explicitByNumber = explicitBreaks?
+                .GroupBy(b => b.BreakNumber)
+                .ToDictionary(g => g.Key, g => g.First())
+                ?? [];
+
+            var slots = new List<CalendarBreakSlot>(templates.Count + explicitByNumber.Count);
+            var seenNumbers = new HashSet<sbyte>();
+
+            foreach (var template in templates)
+            {
+                seenNumbers.Add(template.BreakNumber);
+                if (explicitByNumber.TryGetValue(template.BreakNumber, out var explicitBreak))
+                {
+                    var starts = TimeOnly.FromDateTime(explicitBreak.StartAt);
+                    var ends = TimeOnly.FromDateTime(explicitBreak.EndsAt);
+                    slots.Add(new CalendarBreakSlot(
+                        template.BreakNumber,
+                        starts,
+                        ends,
+                        date.ToDateTime(starts),
+                        date.ToDateTime(ends),
+                        explicitBreak.MusicEnabled));
+                }
+                else
+                {
+                    slots.Add(new CalendarBreakSlot(
+                        template.BreakNumber,
+                        template.StartsTime,
+                        template.EndsTime,
+                        date.ToDateTime(template.StartsTime),
+                        date.ToDateTime(template.EndsTime),
+                        true));
+                }
+            }
+
+            if (explicitBreaks != null)
+            {
+                foreach (var explicitBreak in explicitBreaks.Where(b => !seenNumbers.Contains(b.BreakNumber)).OrderBy(b => b.StartAt))
+                {
+                    var starts = TimeOnly.FromDateTime(explicitBreak.StartAt);
+                    var ends = TimeOnly.FromDateTime(explicitBreak.EndsAt);
+                    slots.Add(new CalendarBreakSlot(
+                        explicitBreak.BreakNumber,
+                        starts,
+                        ends,
+                        date.ToDateTime(starts),
+                        date.ToDateTime(ends),
+                        explicitBreak.MusicEnabled));
+                }
+            }
+
+            return slots;
         }
     }
 }
