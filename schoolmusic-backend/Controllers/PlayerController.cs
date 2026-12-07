@@ -1,13 +1,17 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using schoolmusic_backend.Configuration;
 using schoolmusic_backend.Extensions;
+using schoolmusic_backend.Models;
 using schoolmusic_backend.Services;
 
 namespace schoolmusic_backend.Controllers;
 
 public sealed record SetVolumeDto(int Volume);
+public sealed record SeekPlayerDto(long PositionMs);
+public sealed record PlaySongDto(bool InterruptCurrentPlayback = true, bool ResumeBreakAfterPlayback = false);
 public sealed record PlayFileDto(string PathOrUrl, string? Title, string? Artist)
 {
     public bool InterruptCurrentPlayback { get; init; } = true;
@@ -46,7 +50,8 @@ public sealed class PlayerController(
     IBreakSchedulerService scheduler,
     IOptions<AudioOptions>? audioOptions = null,
     ILogger<PlayerController>? logger = null,
-    IPresentationModeService? presentationMode = null) : ControllerBase
+    IPresentationModeService? presentationMode = null,
+    schoolmusicContext? db = null) : ControllerBase
 {
     private static readonly string[] SupportedUploadExtensions = [".mp3", ".wav", ".ogg", ".flac", ".m4a", ".mp4"];
     /// <summary>
@@ -195,6 +200,61 @@ public sealed class PlayerController(
             : PlaybackCommandAsync(spotify.ResumeAsync(cancellationToken), cancellationToken);
 
     /// <summary>
+    /// Przewija aktualnie odtwarzany utwór w LibVLC do podanej pozycji (w milisekundach).
+    /// </summary>
+    [HttpPost("seek")]
+    [Authorize(Roles = "mod,admin,head_admin")]
+    [ProducesResponseType<PlayerStatusDto>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status403Forbidden)]
+    public Task<IActionResult> Seek([FromBody] SeekPlayerDto dto) =>
+        AudioCommandAsync(audioPlayer.SeekAsync(dto.PositionMs));
+
+    /// <summary>
+    /// Odtwarza utwór z tabeli songs przez lokalny silnik LibVLC.
+    /// </summary>
+    [HttpPost("play-song/{songId:int}")]
+    [Authorize(Roles = "mod,admin,head_admin")]
+    [ProducesResponseType<PlayerStatusDto>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> PlaySong(int songId, [FromBody] PlaySongDto? dto = null, CancellationToken cancellationToken = default)
+    {
+        if (db == null)
+        {
+            return this.Create(StatusCodes.Status503ServiceUnavailable, "Baza danych utworów jest niedostępna.");
+        }
+
+        var song = await db.Songs
+            .AsNoTracking()
+            .Include(s => s.Artist)
+            .FirstOrDefaultAsync(s => s.Id == songId && s.IsActive, cancellationToken);
+
+        if (song == null)
+        {
+            return this.Create(StatusCodes.Status404NotFound, "Nie znaleziono aktywnego utworu o podanym ID.");
+        }
+
+        if (string.IsNullOrWhiteSpace(song.SongUrl))
+        {
+            return this.Create(StatusCodes.Status400BadRequest, "Ten utwór nie ma przypisanego adresu audio (SongUrl) do odtworzenia przez LibVLC.");
+        }
+
+        var options = dto ?? new PlaySongDto();
+        return await PlayManualMediaCoreAsync(
+            song.SongUrl,
+            song.Title,
+            song.Artist?.Name ?? "Nieznany wykonawca",
+            options.InterruptCurrentPlayback,
+            options.ResumeBreakAfterPlayback,
+            cancellationToken);
+    }
+
+    /// <summary>
     /// Odtwarza wskazany plik lokalny lub strumień z adresu URL.
     /// </summary>
     [HttpPost("play-file")]
@@ -330,13 +390,7 @@ public sealed class PlayerController(
                 "Aktualnie trwa odtwarzanie muzyki. Ustaw interruptCurrentPlayback=true, aby je przerwać.");
         }
 
-        var directory = string.IsNullOrWhiteSpace(audioOptions?.Value.RecordingsDirectory)
-            ? Path.Combine(AppContext.BaseDirectory, "recordings")
-            : audioOptions.Value.RecordingsDirectory;
-        Directory.CreateDirectory(directory);
-        var path = Path.Combine(directory, $"{Guid.NewGuid()}_{Path.GetFileName(file.FileName)}");
-        await using (var stream = System.IO.File.Create(path))
-            await file.CopyToAsync(stream, cancellationToken);
+        var path = await AudioPlayerService.SaveUploadedFileAsync(file, audioOptions?.Value, cancellationToken);
 
         return await PlayManualMediaCoreAsync(
             path,

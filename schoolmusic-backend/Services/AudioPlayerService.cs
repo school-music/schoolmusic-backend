@@ -37,6 +37,7 @@ namespace schoolmusic_backend.Services
         Task<ServiceResult<PlayerStatusDto>> PauseAsync();
         Task<ServiceResult<PlayerStatusDto>> ResumeAsync();
         Task<ServiceResult<PlayerStatusDto>> StopAsync();
+        Task<ServiceResult<PlayerStatusDto>> SeekAsync(long positionMs);
 
         /// <summary>
         /// Zdarzenie wywoływane po zakończeniu odtwarzania utworu
@@ -52,7 +53,14 @@ namespace schoolmusic_backend.Services
     {
         private static readonly Lock CoreInitLock = new();
         private static bool _coreInitialized;
-        private static readonly HttpClient SharedHttpClient = new() { Timeout = TimeSpan.FromSeconds(30) };
+        private static readonly HttpClient SharedHttpClient = CreateSharedHttpClient();
+
+        private static HttpClient CreateSharedHttpClient()
+        {
+            var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("SchoolMusic/1.0");
+            return client;
+        }
         private static readonly HashSet<string> SupportedMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
         {
             ".mp3", ".mp4", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".webm", ".mkv"
@@ -305,6 +313,13 @@ namespace schoolmusic_backend.Services
 
                 return ServiceResult<PlayerStatusDto>.Ok(GetStatus(), "Rozpoczęto odtwarzanie.");
             }
+            catch (HttpRequestException ex)
+            {
+                TryDeleteTempFile(newTempCacheFile);
+                _logger.LogError(ex, "Nie udało się pobrać pliku ze źródła ({StatusCode}).", ex.StatusCode);
+                var statusLabel = ex.StatusCode.HasValue ? $" (HTTP {(int)ex.StatusCode.Value})" : "";
+                return ServiceResult<PlayerStatusDto>.BadRequest($"Nie udało się pobrać pliku ze źródła{statusLabel}.");
+            }
             catch (Exception ex)
             {
                 TryDeleteTempFile(newTempCacheFile);
@@ -367,6 +382,48 @@ namespace schoolmusic_backend.Services
 
             await BroadcastPlaybackStatusAsync();
             return ServiceResult<PlayerStatusDto>.Ok(GetStatus(), "Zatrzymano odtwarzanie.");
+        }
+
+        /// <summary>
+        /// Przewija aktualnie odtwarzany utwór do wskazanej pozycji w milisekundach.
+        /// </summary>
+        public async Task<ServiceResult<PlayerStatusDto>> SeekAsync(long positionMs)
+        {
+            lock (_lock)
+            {
+                if (_currentSource == "None" || (!_mediaPlayer.IsPlaying && _mediaPlayer.State != VLCState.Paused))
+                {
+                    return ServiceResult<PlayerStatusDto>.BadRequest("Odtwarzacz nie odtwarza obecnie żadnego utworu.");
+                }
+
+                long length = _mediaPlayer.Length;
+                long clamped = length > 0
+                    ? Math.Clamp(positionMs, 0, length)
+                    : Math.Max(0, positionMs);
+                _mediaPlayer.Time = clamped;
+            }
+
+            await BroadcastPlaybackStatusAsync();
+            return ServiceResult<PlayerStatusDto>.Ok(GetStatus(), "Zmieniono pozycję odtwarzania.");
+        }
+
+        public static string ResolveRecordingsDirectory(AudioOptions? options) =>
+            string.IsNullOrWhiteSpace(options?.RecordingsDirectory)
+                ? Path.Combine(AppContext.BaseDirectory, "recordings")
+                : options.RecordingsDirectory;
+
+        public static async Task<string> SaveUploadedFileAsync(
+            IFormFile file,
+            AudioOptions? options,
+            CancellationToken cancellationToken)
+        {
+            var directory = ResolveRecordingsDirectory(options);
+            Directory.CreateDirectory(directory);
+            var safeFileName = Path.GetFileName(file.FileName);
+            var path = Path.Combine(directory, $"{Guid.NewGuid()}_{safeFileName}");
+            await using var stream = File.Create(path);
+            await file.CopyToAsync(stream, cancellationToken);
+            return path;
         }
 
         public static bool IsMp4Media(string? pathOrUrl)
