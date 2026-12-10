@@ -7,61 +7,31 @@ namespace schoolmusic_backend.Services
     /// </summary>
     public class SpotifySongSource : ISongSourceService
     {
-        private readonly string? _clientId;
-        private readonly string? _clientSecret;
         private readonly ILogger<SpotifySongSource> _logger;
-        private SpotifyClient? _client;
-        private readonly SemaphoreSlim _initLock = new(1, 1);
+        private readonly SpotifyClient? _client;
 
-        public bool IsConfigured => !string.IsNullOrWhiteSpace(_clientId) && !string.IsNullOrWhiteSpace(_clientSecret);
+        public bool IsConfigured => _client != null;
 
         public SpotifySongSource(IConfiguration configuration, ILogger<SpotifySongSource> logger)
         {
             _logger = logger;
-            _clientId = configuration["Spotify:ClientId"] ?? configuration["SPOTIFY_CLIENT_ID"];
-            _clientSecret = configuration["Spotify:ClientSecret"] ?? configuration["SPOTIFY_CLIENT_SECRET"];
+            var clientId = configuration["Spotify:ClientId"] ?? configuration["SPOTIFY_CLIENT_ID"];
+            var clientSecret = configuration["Spotify:ClientSecret"] ?? configuration["SPOTIFY_CLIENT_SECRET"];
 
-            if (!IsConfigured)
+            if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(clientSecret))
             {
                 _logger.LogInformation("SpotifySongSource zainicjalizowany w trybie gotowości (brak skonfigurowanych kluczy Spotify ClientId/ClientSecret).");
+                return;
             }
-            else
-            {
-                _logger.LogInformation("SpotifySongSource skonfigurowany z poświadczeniami ClientId.");
-            }
-        }
 
-        private async Task<SpotifyClient?> GetClientAsync()
-        {
-            if (!IsConfigured) return null;
-            if (_client != null) return _client;
-
-            await _initLock.WaitAsync();
-            try
-            {
-                if (_client != null) return _client;
-
-                var config = SpotifyClientConfig.CreateDefault();
-                var request = new ClientCredentialsRequest(_clientId!, _clientSecret!);
-                var response = await new OAuthClient(config).RequestToken(request);
-
-                _client = new SpotifyClient(config.WithToken(response.AccessToken));
-                return _client;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Błąd podczas uwierzytelniania ze Spotify API: {Message}", ex.Message);
-                return null;
-            }
-            finally
-            {
-                _initLock.Release();
-            }
+            var authenticator = new ClientCredentialsAuthenticator(clientId, clientSecret);
+            _client = new SpotifyClient(SpotifyClientConfig.CreateDefault().WithAuthenticator(authenticator));
+            _logger.LogInformation("SpotifySongSource skonfigurowany z poświadczeniami ClientId.");
         }
 
         public async Task<IEnumerable<ExternalTrackDto>> SearchTracksAsync(string query, int limit = 10)
         {
-            if (!IsConfigured || string.IsNullOrWhiteSpace(query))
+            if (_client == null || string.IsNullOrWhiteSpace(query))
             {
                 _logger.LogDebug("Wyszukiwanie Spotify pominięte (brak konfiguracji lub puste zapytanie).");
                 return Enumerable.Empty<ExternalTrackDto>();
@@ -69,15 +39,12 @@ namespace schoolmusic_backend.Services
 
             try
             {
-                var client = await GetClientAsync();
-                if (client == null) return Enumerable.Empty<ExternalTrackDto>();
-
                 var searchRequest = new SearchRequest(SearchRequest.Types.Track, query)
                 {
                     Limit = Math.Clamp(limit, 1, 10)
                 };
 
-                var searchResult = await client.Search.Item(searchRequest);
+                var searchResult = await _client.Search.Item(searchRequest);
                 if (searchResult.Tracks?.Items == null)
                 {
                     return Enumerable.Empty<ExternalTrackDto>();
@@ -102,16 +69,13 @@ namespace schoolmusic_backend.Services
 
         public async Task<ExternalTrackDto?> GetTrackByIdAsync(string externalId)
         {
-            if (!IsConfigured || string.IsNullOrWhiteSpace(externalId))
+            if (_client == null || string.IsNullOrWhiteSpace(externalId))
             {
                 return null;
             }
 
             try
             {
-                var client = await GetClientAsync();
-                if (client == null) return null;
-
                 var cleanId = externalId.Trim();
                 if (cleanId.StartsWith("spotify:track:", StringComparison.OrdinalIgnoreCase))
                 {
@@ -124,7 +88,7 @@ namespace schoolmusic_backend.Services
                     cleanId = qIndex >= 0 ? part[..qIndex] : part;
                 }
 
-                var track = await client.Tracks.Get(cleanId);
+                var track = await _client.Tracks.Get(cleanId);
                 if (track == null) return null;
 
                 return new ExternalTrackDto(

@@ -6,13 +6,13 @@ using schoolmusic_backend.Services;
 namespace schoolmusic_backend.Controllers
 {
     /// <summary>
-    /// Kontroler API udostępniający statystyki dla panelu administratora
+    /// Kontroler API udostępniający dzienną aktywność i statystyki panelu administratora.
     /// </summary>
-    /// <remarks>Dostęp wyłącznie dla ról 'admin' i 'head_admin'</remarks>
     [Route("api/statistics")]
     [ApiController]
-    [Authorize(Roles = "admin,head_admin")]
+    [Authorize]
     [Produces("application/json")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public class StatisticsController : ControllerBase
     {
         private readonly IStatisticsService _statisticsService;
@@ -27,17 +27,32 @@ namespace schoolmusic_backend.Controllers
         /// aktywność z ostatnich 7 dni oraz TOP 10 najczęściej odtwarzanych utworów i wykonawców.
         /// </summary>
         [HttpGet("dashboard")]
-        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        [Authorize(Roles = "admin,head_admin")]
         [ProducesResponseType<DashboardStatisticsDto>(StatusCodes.Status200OK)]
         [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
         [ProducesResponseType<ProblemDetails>(StatusCodes.Status403Forbidden)]
         [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable)]
-        public async Task<IActionResult> GetDashboard(CancellationToken cancellationToken)
+        public Task<IActionResult> GetDashboard(CancellationToken cancellationToken) =>
+            GetStatisticsAsync(dashboard => dashboard, cancellationToken);
+
+        /// <summary>
+        /// Zwraca dzienną liczbę odtworzeń i głosów z ostatnich 7 dni.
+        /// </summary>
+        [HttpGet("activity")]
+        [ProducesResponseType<IReadOnlyList<DailyActivityDto>>(StatusCodes.Status200OK)]
+        [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable)]
+        public Task<IActionResult> GetActivity(CancellationToken cancellationToken) =>
+            GetStatisticsAsync(dashboard => dashboard.DailyActivity, cancellationToken);
+
+        private async Task<IActionResult> GetStatisticsAsync(
+            Func<DashboardStatisticsDto, object> select,
+            CancellationToken cancellationToken)
         {
             try
             {
                 var dashboard = await _statisticsService.GetDashboardAsync(cancellationToken);
-                return Ok(dashboard);
+                return Ok(select(dashboard));
             }
             catch (StatisticsUnavailableException ex)
             {
