@@ -6,6 +6,9 @@
 # dotenv files
 .env
 
+# Local copy of the optional song seed script
+/docs/seed_songs.sql
+
 # User-specific files
 *.rsuser
 *.suo
