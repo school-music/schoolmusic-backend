@@ -250,13 +250,7 @@ namespace schoolmusic_backend.Controllers
                 return this.Create(StatusCodes.Status503ServiceUnavailable, "Usługa odzyskiwania hasła jest niedostępna.");
             }
 
-            int? callerId = HttpContext.GetCurrentUserId();
-            if (callerId == null)
-            {
-                return this.Create(StatusCodes.Status401Unauthorized, "Nieprawidłowy token uwierzytelniający.");
-            }
-
-            var caller = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == callerId.Value, cancellationToken);
+            var caller = await GetCallerAsync(cancellationToken);
             if (caller == null)
             {
                 return this.Create(StatusCodes.Status401Unauthorized, "Nieprawidłowy token uwierzytelniający.");
@@ -269,6 +263,47 @@ namespace schoolmusic_backend.Controllers
             }
 
             return Ok(result.Data);
+        }
+
+        /// <summary>
+        /// Ustawia skonfigurowane hasło domyślne konta lokalnego i unieważnia jego dotychczasowe sesje.
+        /// </summary>
+        [HttpPost("{id:int}/reset-password-to-default")]
+        [Authorize(Roles = "admin,head_admin")]
+        [ProducesResponseType<UsersController.AuthMessageResponseDto>(StatusCodes.Status200OK)]
+        [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType<ProblemDetails>(StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType<ProblemDetails>(StatusCodes.Status403Forbidden)]
+        [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+        [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable)]
+        public async Task<IActionResult> ResetUserPasswordToDefault(int id, CancellationToken cancellationToken = default)
+        {
+            if (_passwordRecoveryService == null)
+            {
+                return this.Create(StatusCodes.Status503ServiceUnavailable, "Usługa odzyskiwania hasła jest niedostępna.");
+            }
+
+            var caller = await GetCallerAsync(cancellationToken);
+            if (caller == null)
+            {
+                return this.Create(StatusCodes.Status401Unauthorized, "Nieprawidłowy token uwierzytelniający.");
+            }
+
+            var result = await _passwordRecoveryService.ResetToDefaultPasswordAsync(id, caller.Id, caller.RankId, cancellationToken);
+            if (!result.Success || result.Data == null)
+            {
+                return this.Create(result.StatusCode, result.Message ?? "Nie udało się zresetować hasła.");
+            }
+
+            return Ok(new UsersController.AuthMessageResponseDto(result.Data));
+        }
+
+        private async Task<User?> GetCallerAsync(CancellationToken cancellationToken)
+        {
+            var callerId = HttpContext.GetCurrentUserId();
+            return callerId == null
+                ? null
+                : await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == callerId.Value, cancellationToken);
         }
     }
 }

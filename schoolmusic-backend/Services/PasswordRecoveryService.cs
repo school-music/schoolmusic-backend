@@ -29,6 +29,7 @@ public interface IPasswordRecoveryService
     Task<PasswordRecoveryRequestResponseDto> RequestRecoveryAsync(string identifier, CancellationToken cancellationToken = default);
     Task<ServiceResult<string>> ConfirmRecoveryAsync(string rawToken, string newPassword, CancellationToken cancellationToken = default);
     Task<ServiceResult<AdminIssuedRecoveryDto>> IssueAdminAssistedRecoveryAsync(int targetUserId, int callerUserId, int callerRankId, CancellationToken cancellationToken = default);
+    Task<ServiceResult<string>> ResetToDefaultPasswordAsync(int targetUserId, int callerUserId, int callerRankId, CancellationToken cancellationToken = default);
     PasswordRecoveryRequestResponseDto GetSchoolProviderGuidance();
 }
 
@@ -191,25 +192,10 @@ public sealed class PasswordRecoveryService(
         int callerRankId,
         CancellationToken cancellationToken = default)
     {
-        if (targetUserId == callerUserId)
+        var target = await FindAdminResetTargetAsync(targetUserId, callerUserId, callerRankId, cancellationToken);
+        if (target.Data is not { } targetUser)
         {
-            return ServiceResult<AdminIssuedRecoveryDto>.BadRequest("Nie możesz wystawić administratorowego resetu dla własnego konta.");
-        }
-
-        var targetUser = await context.Users.FirstOrDefaultAsync(u => u.Id == targetUserId, cancellationToken);
-        if (targetUser == null)
-        {
-            return ServiceResult<AdminIssuedRecoveryDto>.NotFound("Nie znaleziono użytkownika o podanym identyfikatorze.");
-        }
-
-        if (targetUser.RankId > callerRankId)
-        {
-            return ServiceResult<AdminIssuedRecoveryDto>.Forbidden("Nie masz uprawnień do resetowania hasła użytkownika o wyższej randze.");
-        }
-
-        if (string.Equals(targetUser.AuthProvider, "ldap", StringComparison.OrdinalIgnoreCase))
-        {
-            return ServiceResult<AdminIssuedRecoveryDto>.BadRequest("Konta szkolne (LDAP) muszą resetować hasło w szkolnym systemie tożsamości.");
+            return new() { StatusCode = target.StatusCode, Message = target.Message };
         }
 
         var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
@@ -230,7 +216,64 @@ public sealed class PasswordRecoveryService(
             mobileResetUrl));
     }
 
-    private async Task<(PasswordResetToken Entity, string RawToken, DateTime ExpiresAt, string ResetUrl, string? MobileResetUrl)> CreateResetTokenAsync(
+    public async Task<ServiceResult<string>> ResetToDefaultPasswordAsync(
+        int targetUserId,
+        int callerUserId,
+        int callerRankId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!_authOptions.IsAdminDefaultResetEnabled || _authOptions.AdminDefaultResetPassword is not { } password)
+        {
+            return ServiceResult<string>.ServiceUnavailable("Nie skonfigurowano domyślnego hasła do resetowania.");
+        }
+
+        var target = await FindAdminResetTargetAsync(targetUserId, callerUserId, callerRankId, cancellationToken);
+        if (target.Data is not { } targetUser)
+        {
+            return new() { StatusCode = target.StatusCode, Message = target.Message };
+        }
+
+        targetUser.UserPassword = BCrypt.Net.BCrypt.HashPassword(password);
+        var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
+        targetUser.PasswordChangedAt = utcNow;
+        await MarkResetTokensUsedAsync(targetUser.Id, utcNow, cancellationToken);
+        await sessionTokenService.RevokeAllUserSessionsAsync(targetUser, cancellationToken);
+
+        logger?.LogInformation("Administrator {AdminUserId} zresetował hasło konta lokalnego {TargetUserId}.", callerUserId, targetUser.Id);
+        return ServiceResult<string>.Ok($"Zresetowano hasło konta {targetUser.UserLogin} do hasła domyślnego.");
+    }
+
+    private async Task<ServiceResult<User>> FindAdminResetTargetAsync(
+        int targetUserId,
+        int callerUserId,
+        int callerRankId,
+        CancellationToken cancellationToken)
+    {
+        if (targetUserId == callerUserId)
+        {
+            return ServiceResult<User>.BadRequest("Nie możesz wystawić administratorowego resetu dla własnego konta.");
+        }
+
+        var targetUser = await context.Users.FirstOrDefaultAsync(u => u.Id == targetUserId, cancellationToken);
+        if (targetUser == null)
+        {
+            return ServiceResult<User>.NotFound("Nie znaleziono użytkownika o podanym identyfikatorze.");
+        }
+
+        if (targetUser.RankId > callerRankId)
+        {
+            return ServiceResult<User>.Forbidden("Nie masz uprawnień do resetowania hasła użytkownika o wyższej randze.");
+        }
+
+        if (string.Equals(targetUser.AuthProvider, "ldap", StringComparison.OrdinalIgnoreCase))
+        {
+            return ServiceResult<User>.BadRequest("Konta szkolne (LDAP) muszą resetować hasło w szkolnym systemie tożsamości.");
+        }
+
+        return ServiceResult<User>.Ok(targetUser);
+    }
+
+    private async Task MarkResetTokensUsedAsync(
         int userId,
         DateTime utcNow,
         CancellationToken cancellationToken)
@@ -242,6 +285,14 @@ public sealed class PasswordRecoveryService(
         {
             oldToken.UsedAt = utcNow;
         }
+    }
+
+    private async Task<(PasswordResetToken Entity, string RawToken, DateTime ExpiresAt, string ResetUrl, string? MobileResetUrl)> CreateResetTokenAsync(
+        int userId,
+        DateTime utcNow,
+        CancellationToken cancellationToken)
+    {
+        await MarkResetTokensUsedAsync(userId, utcNow, cancellationToken);
 
         var rawToken = TokenHashing.GenerateUrlSafeToken(32);
         var expiresAt = utcNow.AddMinutes(Math.Clamp(_authOptions.PasswordResetTokenMinutes, 5, 60));

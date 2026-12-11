@@ -26,6 +26,9 @@ public sealed class AuthOptions
     public bool AllowLocalRegistration { get; set; }
     public bool EmailLoginEnabled { get; set; } = true;
     public int PasswordResetTokenMinutes { get; set; } = 15;
+    public string? AdminDefaultResetPassword { get; set; }
+    public bool IsAdminDefaultResetEnabled =>
+        AdminDefaultResetPassword is { Length: >= 8 } password && !string.IsNullOrWhiteSpace(password);
     public int EmailVerificationTokenMinutes { get; set; } = 1440;
     public string PublicBaseUrl { get; set; } = DefaultPublicBaseUrl;
     public string PasswordResetUrlTemplate { get; set; } = DefaultPasswordResetUrlTemplate;

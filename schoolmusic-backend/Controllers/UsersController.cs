@@ -146,7 +146,8 @@ public class UsersController : ControllerBase
         bool PasswordRecoveryEnabled,
         string? SchoolIdentityProviderUrl,
         string SchoolRecoveryGuidance,
-        bool MobileDeepLinksEnabled = true
+        bool MobileDeepLinksEnabled = true,
+        bool AdminDefaultPasswordResetEnabled = false
     );
 
     public sealed record AuthMessageResponseDto(string Message);
@@ -188,7 +189,8 @@ public class UsersController : ControllerBase
             PasswordRecoveryEnabled: true,
             SchoolIdentityProviderUrl: string.IsNullOrWhiteSpace(schoolUrl) ? null : schoolUrl.Trim(),
             SchoolRecoveryGuidance: guidance,
-            MobileDeepLinksEnabled: AreMobileDeepLinksEnabled));
+            MobileDeepLinksEnabled: AreMobileDeepLinksEnabled,
+            AdminDefaultPasswordResetEnabled: _authOptions?.Value.IsAdminDefaultResetEnabled == true));
     }
 
     /// <summary>
@@ -710,7 +712,6 @@ public class UsersController : ControllerBase
         var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
         user.UserPassword = BCrypt.Net.BCrypt.HashPassword(dto.newPassword);
         user.PasswordChangedAt = utcNow;
-        await _context.SaveChangesAsync(cancellationToken);
 
         if (_sessionTokenService != null)
         {

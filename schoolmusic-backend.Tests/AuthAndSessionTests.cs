@@ -59,6 +59,7 @@ public sealed class AuthAndSessionTests
         Assert.True(caps.LdapEnabled);
         Assert.True(caps.PasswordRecoveryEnabled);
         Assert.True(caps.MobileDeepLinksEnabled);
+        Assert.False(caps.AdminDefaultPasswordResetEnabled);
         Assert.Equal("https://idp.school.test/reset-password", caps.SchoolIdentityProviderUrl);
     }
 
@@ -378,6 +379,66 @@ public sealed class AuthAndSessionTests
             password = "RecoveredByAdmin123!"
         });
         assistedLogin.EnsureSuccessStatusCode();
+    }
+
+    [Fact]
+    public async Task AdminDefaultReset_RespectsAccountBoundariesAndInvalidatesCredentialsAndSessions()
+    {
+        const string originalPassword = "OldPassword123!";
+        const string defaultPassword = "zaq123WSX";
+        const string newPassword = "NewPassword123!";
+        using var factory = new TestWebApplicationFactory
+        {
+            ExtraConfiguration = new Dictionary<string, string?> { ["Auth:AdminDefaultResetPassword"] = defaultPassword }
+        };
+        var admin = await factory.SeedUserAsync("admin_reset", originalPassword, rankId: 3);
+        var head = await factory.SeedUserAsync("head_reset", originalPassword, rankId: 4);
+        var schoolUser = await factory.SeedUserAsync("ldap_reset", originalPassword, authProvider: "ldap");
+        var target = await factory.SeedUserAsync("student_reset", originalPassword);
+        using var adminClient = factory.CreateClient();
+        using var targetClient = factory.CreateClient();
+        var resetPath = $"/api/users/{target.Id}/reset-password-to-default";
+
+        await ReadProblemAsync(await adminClient.PostAsync(resetPath, null), HttpStatusCode.Unauthorized);
+        var adminLogin = await (await adminClient.PostAsJsonAsync("/api/auth/login", new { name = admin.UserLogin, password = originalPassword }))
+            .Content.ReadFromJsonAsync<UsersController.LoginResponseDto>();
+        Authorize(adminClient, adminLogin!.jwtSecurityToken);
+
+        await ReadProblemAsync(await adminClient.PostAsync($"/api/users/{head.Id}/reset-password-to-default", null), HttpStatusCode.Forbidden);
+        await ReadProblemAsync(await adminClient.PostAsync($"/api/users/{schoolUser.Id}/reset-password-to-default", null), HttpStatusCode.BadRequest);
+        await ReadProblemAsync(await adminClient.PostAsync($"/api/users/{admin.Id}/reset-password-to-default", null), HttpStatusCode.BadRequest);
+        await ReadProblemAsync(await adminClient.PostAsync("/api/users/99999/reset-password-to-default", null), HttpStatusCode.NotFound);
+
+        var link = await (await adminClient.PostAsync($"/api/users/{target.Id}/reset-password", null))
+            .Content.ReadFromJsonAsync<AdminIssuedRecoveryDto>();
+        Assert.NotNull(link);
+
+        var targetLogin = await (await targetClient.PostAsJsonAsync("/api/auth/login", new { name = target.UserLogin, password = originalPassword }))
+            .Content.ReadFromJsonAsync<UsersController.LoginResponseDto>();
+        Authorize(targetClient, targetLogin!.jwtSecurityToken);
+        await ReadProblemAsync(await targetClient.PostAsync(resetPath, null), HttpStatusCode.Forbidden);
+        (await targetClient.GetAsync("/api/auth/me")).EnsureSuccessStatusCode();
+
+        var reset = await adminClient.PostAsync(resetPath, null);
+        reset.EnsureSuccessStatusCode();
+        Assert.DoesNotContain(defaultPassword, await reset.Content.ReadAsStringAsync());
+        await ReadProblemAsync(await targetClient.GetAsync("/api/auth/me"), HttpStatusCode.Unauthorized);
+
+        targetClient.DefaultRequestHeaders.Authorization = null;
+        await ReadProblemAsync(await targetClient.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = targetLogin.refreshToken }), HttpStatusCode.Unauthorized);
+        await ReadProblemAsync(await targetClient.PostAsJsonAsync("/api/auth/password-recovery/confirm", new { token = link.ResetToken, newPassword }), HttpStatusCode.BadRequest);
+        await ReadProblemAsync(await targetClient.PostAsJsonAsync("/api/auth/login", new { name = target.UserLogin, password = originalPassword }), HttpStatusCode.Unauthorized);
+
+        var resetLogin = await (await targetClient.PostAsJsonAsync("/api/auth/login", new { name = target.UserLogin, password = defaultPassword }))
+            .Content.ReadFromJsonAsync<UsersController.LoginResponseDto>();
+        Assert.NotNull(resetLogin);
+        Authorize(targetClient, resetLogin.jwtSecurityToken);
+        (await targetClient.PostAsJsonAsync("/api/auth/change-password", new { currentPassword = defaultPassword, newPassword })).EnsureSuccessStatusCode();
+        await ReadProblemAsync(await targetClient.GetAsync("/api/auth/me"), HttpStatusCode.Unauthorized);
+
+        targetClient.DefaultRequestHeaders.Authorization = null;
+        await ReadProblemAsync(await targetClient.PostAsJsonAsync("/api/auth/login", new { name = target.UserLogin, password = defaultPassword }), HttpStatusCode.Unauthorized);
+        (await targetClient.PostAsJsonAsync("/api/auth/login", new { name = target.UserLogin, password = newPassword })).EnsureSuccessStatusCode();
     }
 
     [Fact]
